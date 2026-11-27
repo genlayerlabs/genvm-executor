@@ -1,0 +1,9 @@
+{
+  "name": "bekko-embedding-v1-a25m-qint8",
+  "tokenizer": "tokenizer.json",
+  "inputs": ["input_ids", "attention_mask"],
+  "output": "last_hidden_state",
+  "pooling": "mean",
+  "normalize": true,
+  "tokens_truncate": 2048
+}

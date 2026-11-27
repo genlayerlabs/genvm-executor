@@ -97,6 +97,38 @@ rec {
       );
     };
 
+  # a frozen runner, served as the committed zip itself: rebuilding it would tie
+  # its hash to today's make-zip.py and python
+  packageArchived =
+    {
+      id,
+      hash,
+      zip,
+      fork ? null,
+      supersedes ? null,
+    }:
+    let
+      got = builtins.hashFile "sha256" zip;
+      want = builtins.convertHash {
+        inherit hash;
+        toHashFormat = "base16";
+      };
+    in
+    if got != want then
+      throw "archived runner ${id}: ${toString zip} does not match ${hash}"
+    else
+      {
+        inherit
+          id
+          hash
+          fork
+          supersedes
+          ;
+        uid = "${id}:${hashToIDHash hash}";
+        derivation = zip;
+        archived = true;
+      };
+
   packageWithRunnerJSON =
     {
       id,

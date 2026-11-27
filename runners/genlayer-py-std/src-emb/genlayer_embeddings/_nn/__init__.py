@@ -205,13 +205,15 @@ def get_run_onnx(
 		if inp.data_type in (8, 14, 15):
 			raise Exception(f'data type not supported {inp.name} {inp.dims} {inp.data_type}')
 		dtype = DTYPE_MAP[inp.data_type]
+		if prod(inp.dims) == 0:
+			return builder.add_const(np.zeros(tuple(inp.dims), dtype=dtype))
 		if dat := list(inp.float_data) or list(inp.int32_data) or list(inp.int64_data):
 			return builder.add_const(np.array(dat, dtype=dtype).reshape(inp.dims))
 		if len(inp.raw_data) > 0:
 			return builder.add_const(
 				np.frombuffer(inp.raw_data, dtype=tensor_dtype_to_np_dtype(inp.data_type))
 				.copy()
-				.astype(dtype)
+				.astype(dtype, copy=False)
 				.reshape(tuple(inp.dims))
 			)
 		assert False

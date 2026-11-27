@@ -1,4 +1,5 @@
 import base64
+import re
 import struct
 import typing
 
@@ -57,8 +58,17 @@ def _do_slicing(slicing_tensor, axes, ends, starts, steps):
 """
 
 
+_VAL_RE = re.compile(r'\bv\d+\b')
+
+
+class _ArrayDecl(typing.NamedTuple):
+	name: str
+	value: np.ndarray
+
+
 class Builder:
 	_data: list[str]
+	_prelude: list['str | _ArrayDecl']
 	_globals: dict[str, typing.Any]
 	_consts: dict[int, str]
 
@@ -86,27 +96,7 @@ class Builder:
 		name = f'c{self._next_const}'
 		self._next_const += 1
 		if isinstance(v, np.ndarray):
-			v = v.copy()
-
-			as_bytes = v.tobytes()
-			if len(as_bytes) > 128:
-				if self._compress:
-					import zlib
-
-					new_bytes = zlib.compress(as_bytes, level=9)
-					as_str = f'zlib.decompress(base64.b64decode({repr(base64.b64encode(new_bytes).decode("ascii"))}))'
-				else:
-					as_str = (
-						f'base64.b64decode({repr(base64.b64encode(as_bytes).decode("ascii"))})'
-					)
-			else:
-				as_str = repr(as_bytes)
-
-			self._prelude.append(
-				f'{name} = np.frombuffer({as_str}, dtype=np.{v.dtype}).reshape({v.shape})\n'
-			)
-			# self._prelude.append(f'# ^ {'\n# '.join(repr(v).split('\n'))}\n')
-
+			self._prelude.append(_ArrayDecl(name, v))
 			self._globals[name] = v
 		elif isinstance(v, np.number):
 			self._prelude.append(
@@ -119,8 +109,27 @@ class Builder:
 		self._consts[id(v)] = name
 		return name
 
-	def finish_str(self, parameters: list[str] = []) -> str:
-		d = ''.join(self._data)
+	def _with_dels(self) -> list[str]:
+		"""
+		Frees every intermediate after its last use, so that peak memory is that of
+		the live tensors rather than of the whole graph
+		"""
+		last_use: dict[str, int] = {}
+		for i, line in enumerate(self._data):
+			for name in _VAL_RE.findall(line):
+				last_use[name] = i
+		dead_after: dict[int, list[str]] = {}
+		for name, i in last_use.items():
+			dead_after.setdefault(i, []).append(name)
+		res = []
+		for i, line in enumerate(self._data):
+			res.append(line)
+			if dead := dead_after.get(i):
+				res.append(f'del {", ".join(sorted(dead))}\n')
+		return res
+
+	def finish_str(self, parameters: list[str] = [], *, embed_arrays: bool = True) -> str:
+		d = ''.join(self._with_dels())
 		params_str = ', '.join(parameters)
 		if not d.strip():
 			d = '\tpass\n'
@@ -128,12 +137,31 @@ class Builder:
 			d = '\n'.join('\t' + line for line in d.split('\n') if line.strip()) + '\n'
 
 		self._prelude.append(f'def main({params_str}):\n')
-		d = ''.join(self._prelude) + d
+		d = ''.join(self._render(x, embed_arrays) for x in self._prelude) + d
+		self._prelude.pop()
 
 		return d
 
+	def _render(self, x: 'str | _ArrayDecl', embed_arrays: bool) -> str:
+		if isinstance(x, str):
+			return x
+		if not embed_arrays:
+			return ''
+		as_bytes = x.value.tobytes()
+		if len(as_bytes) > 128:
+			if self._compress:
+				import zlib
+
+				new_bytes = zlib.compress(as_bytes, level=9)
+				as_str = f'zlib.decompress(base64.b64decode({repr(base64.b64encode(new_bytes).decode("ascii"))}))'
+			else:
+				as_str = f'base64.b64decode({repr(base64.b64encode(as_bytes).decode("ascii"))})'
+		else:
+			as_str = repr(as_bytes)
+		return f'{x.name} = np.frombuffer({as_str}, dtype=np.{x.value.dtype}).reshape({x.value.shape})\n'
+
 	def finish(self, parameters: list[str] = []) -> typing.Callable:
-		d = self.finish_str(parameters)
+		d = self.finish_str(parameters, embed_arrays=False)
 		code_obj = compile(d, self._name, 'exec')
 		exec(code_obj, self._globals)
 		return self._globals['main']

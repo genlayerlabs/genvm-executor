@@ -25,6 +25,14 @@ let
           top
         ];
       };
+
+      bekko-embedding-v1-a25m-qint8 = {
+        hash = "sha256-jorcgAIh4QeT71TSy3aG9qVHV6iofPhMxwrgixeCeGY=";
+
+        depends = [
+          top
+        ];
+      };
     };
 
     pyLibs = {
@@ -50,6 +58,13 @@ let
         ];
       };
 
+      tokenizer_json = {
+        hash = "sha256-TcruUVtUYtnS16aaUtO1UChf6kvHludfCcHmTU0e3gA=";
+        depends = [
+          top
+        ];
+      };
+
       genlayer-std = {
         hash = "sha256-Bsc/6heDdcWHZtqs4Mmcg8ul6W3W/UxCtLwRx6UE5Jk=";
         depends = [
@@ -58,11 +73,13 @@ let
       };
 
       genlayer-embeddings = {
-        hash = "sha256-je2HODoZDgfVTBKc5wfFYIQCzEJcJhslGYIoPIatp1c=";
+        hash = "sha256-uYV3BiTGWuPGC8xDI24OiV2Qq3rzaKDZlpyOK/hG2lk=";
+        supersedes = "hqpree1t3470fnac2aeee1y5c2205k22bgk1p98sg8m3s1ndmxbg";
 
         depends = [
           models.all-MiniLM-L6-v2
           pyLibs.word_piece_tokenizer
+          pyLibs.tokenizer_json
           pyLibs.protobuf
         ];
       };

@@ -2,6 +2,7 @@
   "include": [
     "runners/genlayer-py-std/src",
     "runners/genlayer-py-std/src-emb/",
+    "runners/py-libs/pure-py/tokenizer_json",
     "support/scripts",
     "tests/integration"
   ],

@@ -31,6 +31,28 @@ before the main runner using a Seq block:
    #   ]
    # }
 
+It bundles ``all-MiniLM-L6-v2``. Any other embedding model is a runner of its own,
+named ``models-<model>``, added to the same block in any position:
+
+.. code-block:: python
+
+   # {
+   #   "Seq": [
+   #     { "Depends": "models-bekko-embedding-v1-a25m-qint8:<hash>" },
+   #     { "Depends": "py-lib-genlayer-embeddings:<hash>" },
+   #     { "Depends": "py-genlayer:<hash>" }
+   #   ]
+   # }
+
+   import genlayer_embeddings as gle
+
+   embed = gle.SentenceTransformer('bekko-embedding-v1-a25m-qint8')
+   vector = embed('text')  # numpy.float32, shape (384,), unit length
+
+``bekko-embedding-v1-a25m-qint8`` is multilingual and reads up to 2048 tokens,
+about a minute per 900; ``all-MiniLM-L6-v2`` is English-only and reads up to 512.
+Longer input is truncated with a warning
+
 For the full runner specification, see :doc:`/spec/02-execution-environment/04-runners`.
 
 For version history and what changed, see the :doc:`Changelog </python-sdk/changelog>`.

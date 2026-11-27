@@ -54,6 +54,7 @@ in
             };
           }
           { Depends = runnersLib.hashes.pyLibs.word_piece_tokenizer.uid; }
+          { Depends = runnersLib.hashes.pyLibs.tokenizer_json.uid; }
           { Depends = runnersLib.hashes.pyLibs.protobuf.uid; }
           { Depends = runnersLib.hashes.models.all-MiniLM-L6-v2.uid; }
           {

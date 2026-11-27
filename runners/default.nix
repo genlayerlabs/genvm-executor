@@ -6,6 +6,7 @@
 #   derivation # zip file
 #   fork # null (the declaring line's fork) or a fork of install/data/genvm-chainforks.json
 #   supersedes # null or gvm32 hash of the same id
+#   archived # optional, true for a frozen runner that is never `latest`
 # }]
 # all args are optional
 {
@@ -52,4 +53,5 @@ in
 ++ (import ./softfloat args)
 ++ (import ./cpython args)
 ++ (import ./models args)
+++ (import ./archive args)
 ++ [ ]

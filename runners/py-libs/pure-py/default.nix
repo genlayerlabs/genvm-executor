@@ -60,4 +60,8 @@ in
     obj = pyLibs.word_piece_tokenizer;
     rel = "word_piece_tokenizer";
   })
+  (makeSingle {
+    obj = pyLibs.tokenizer_json;
+    rel = "tokenizer_json";
+  })
 ]
