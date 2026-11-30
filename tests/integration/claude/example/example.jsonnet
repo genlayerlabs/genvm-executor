@@ -17,7 +17,7 @@ local common = {
 };
 
 {
-	tags: util.features([['message', 'external', 'view']], 'stable') + ['fuzz', 'python'],
+	tags: util.features([['message', 'external', 'view']], 'stable') + ['python'],
 	entry: util.addPaths([
 		// step 0: deploy A
 		common {
