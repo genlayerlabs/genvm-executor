@@ -57,26 +57,36 @@ pub struct Metrics {
     pub web_module: modules::Metrics,
     pub llm_module: modules::Metrics,
     pub hosts: Box<[host::Metrics]>,
+    pub nondet_queue: rt::supervisor::QueueMetrics,
+    #[serde(flatten)]
+    pub timing: rt::timing::Metrics,
 }
 
-impl<W: calldata::Writer> calldata::codec::Encode<W> for Metrics {
-    type Error = W::Error;
-
-    fn encode(&self, enc: &mut calldata::Encoder<W>) -> Result<(), Self::Error> {
-        enc.start_map(4)?;
-        enc.push_map_k("hosts")?;
-        enc.start_array(self.hosts.len().into_int_comptime())?;
-        for h in self.hosts.iter() {
-            calldata::codec::Encode::encode(h, enc)?;
-        }
-        enc.push_map_k("llm_module")?;
-        calldata::codec::Encode::encode(&self.llm_module, enc)?;
-        enc.push_map_k("supervisor")?;
-        calldata::codec::Encode::encode(&self.supervisor, enc)?;
-        enc.push_map_k("web_module")?;
-        calldata::codec::Encode::encode(&self.web_module, enc)?;
-        Ok(())
+/// What this executor reports to the manager. Durations are in microseconds,
+/// sizes in bytes
+pub fn metrics_report(
+    shared_data: &rt::SharedData,
+    memory: Option<&rt::memlimiter::Peaks>,
+) -> serde_json::Value {
+    #[derive(serde::Serialize)]
+    struct Report<'a> {
+        #[serde(flatten)]
+        metrics: &'a Metrics,
+        allow_two_workers: bool,
+        memory: Option<&'a rt::memlimiter::Peaks>,
+        process: rt::timing::Process,
     }
+
+    serde_json::to_value(Report {
+        metrics: &shared_data.metrics,
+        allow_two_workers: shared_data.allow_two_workers,
+        memory,
+        process: rt::timing::Process::snapshot(),
+    })
+    .unwrap_or_else(|e| {
+        log_warn!(error:err = e; "serializing metrics");
+        serde_json::Value::Null
+    })
 }
 
 pub struct CreateSupervisorNamedArgs {
@@ -642,12 +652,6 @@ pub async fn run_with(
             .context("notify non-deterministic disagreement")?;
     }
 
-    // Module (llm/web) metrics are collected by the manager from its own
-    // execution context; the executor only reports its own counters here.
-    let gvm_metrics = calldata::to_value(&supervisor.shared_data.metrics);
-
-    log_info!(metrics:serde = gvm_metrics; "metrics");
-
     log_debug!("sending final result");
 
     let data_fees_remaining = supervisor.shared_data.data_fees_limit.remaining().await;
@@ -683,6 +687,17 @@ pub async fn run_with(
         }
         Err(e) => Err(e),
     };
+
+    let report = metrics_report(&supervisor.shared_data, Some(context.det_limiter.peaks()));
+    if let Some(mut host) = supervisor
+        .host
+        .try_lock_for(host::host_fns::Methods::ReportMetrics)
+        .await
+    {
+        if let Err(e) = host.report_metrics(&report) {
+            log_warn!(error:ah = e; "reporting metrics");
+        }
+    }
 
     {
         let mut host = supervisor

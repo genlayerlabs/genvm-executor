@@ -28,7 +28,7 @@ pub struct Module {
     metrics: sync::DArc<Metrics>,
 }
 
-#[derive(Default, Debug, serde::Serialize, genlayer_calldata::Encode)]
+#[derive(Default, Debug, serde::Serialize)]
 pub struct Metrics {
     pub calls: genvm_common::stats::metric::Count,
     pub time: stats::metric::Time,

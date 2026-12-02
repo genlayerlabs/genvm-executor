@@ -129,6 +129,7 @@ getrandom = { version = "0.3.2", default-features = false, features = ["std"] }
 hex = "0.4.3"
 itertools = "0.14.0"
 jiff = { version = "0.2.39", default-features = false, features = ["std"] }
+libc = "0.2.162"
 num-bigint = { version = "0.4.6", features = ["serde"] }
 num-rational = { version = "0.4.2", default-features = false, features = [
     "num-bigint",

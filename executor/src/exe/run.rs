@@ -360,6 +360,14 @@ pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
             Vec::new(),
         ));
 
+        if let Some(&idx) = method_hosts.get(genvm::host::host_fns::Methods::ReportMetrics as usize)
+        {
+            let report = genvm::metrics_report(&shared_data, None);
+            if let Err(e) = hosts[usize::from(idx)].report_metrics(&report) {
+                log_warn!(error:ah = e; "reporting metrics");
+            }
+        }
+
         hosts[host_for(genvm::host::host_fns::Methods::ConsumeResult)]
             .consume_result(&result)
             .context("consume result")?;

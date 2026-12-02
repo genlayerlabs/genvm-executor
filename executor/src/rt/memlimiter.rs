@@ -1,12 +1,27 @@
 use genvm_common::*;
-use std::sync::{atomic::AtomicU32, Arc};
+use std::sync::{
+    atomic::{AtomicU32, AtomicU64},
+    Arc,
+};
 
 use crate::int_traits::*;
 use crate::rt;
 
+/// High-water marks shared by a root limiter and everything derived from it
+#[derive(Debug, Default, serde::Serialize)]
+pub struct Peaks {
+    /// Most bytes one limiter ever saw charged against the root budget, counting
+    /// what its parent held when it was derived. Concurrent siblings are not summed
+    pub limiter: AtomicU32,
+    /// Size of the largest wasm linear memory
+    pub wasm_memory: AtomicU64,
+}
+
 struct LimiterInner {
     remaining_memory: AtomicU32,
     new_permanent_allocations: AtomicU32,
+    root_limit: u32,
+    peaks: Arc<Peaks>,
 }
 
 #[derive(Clone)]
@@ -37,6 +52,8 @@ impl Limiter {
         Self(Arc::new(LimiterInner {
             remaining_memory: AtomicU32::new(limit),
             new_permanent_allocations: AtomicU32::new(0),
+            root_limit: limit,
+            peaks: Arc::new(Peaks::default()),
         }))
     }
 
@@ -48,7 +65,13 @@ impl Limiter {
                     .load(std::sync::atomic::Ordering::SeqCst),
             ),
             new_permanent_allocations: AtomicU32::new(0),
+            root_limit: self.0.root_limit,
+            peaks: self.0.peaks.clone(),
         }))
+    }
+
+    pub fn peaks(&self) -> &Arc<Peaks> {
+        &self.0.peaks
     }
 
     pub fn reserve_permanent(&self, delta: u64) -> Option<PermanentAllocation> {
@@ -158,6 +181,11 @@ impl Limiter {
                         prev_remaining.checked_sub(delta).is_some(),
                         "limiter remaining_memory overflow: {prev_remaining} - {delta}",
                     );
+                    let used = self.0.root_limit.saturating_sub(prev_remaining - delta);
+                    self.0
+                        .peaks
+                        .limiter
+                        .fetch_max(used, std::sync::atomic::Ordering::Relaxed);
                     break;
                 }
                 Err(new_remaining) => remaining = new_remaining,
@@ -212,6 +240,12 @@ impl wasmtime::ResourceLimiter for Limiter {
 
         let delta = delta.into_int_downcast_panicking();
         let success = self.consume(delta);
+        if success {
+            self.0.peaks.wasm_memory.fetch_max(
+                desired.into_int_comptime(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
 
         if current == 0 && !success {
             Err(rt::errors::Error::vm(
@@ -285,5 +319,36 @@ impl wasmtime::ResourceLimiter for Limiter {
 
     fn memories(&self) -> usize {
         100
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn peak_counts_what_the_parent_held_at_derivation() {
+        let root = Limiter::with_limit(1000);
+        assert!(root.consume(100));
+        let child = root.derived();
+        assert!(child.consume(50));
+        child.release(50);
+        root.release(100);
+        assert!(root.consume(10));
+
+        assert_eq!(root.peaks().limiter.load(Ordering::SeqCst), 150);
+    }
+
+    #[test]
+    fn wasm_memory_peak_is_the_largest_granted_memory() {
+        use wasmtime::ResourceLimiter;
+
+        let mut limiter = Limiter::with_limit(1000);
+        assert!(limiter.memory_growing(0, 300, None).unwrap());
+        assert!(limiter.derived().memory_growing(0, 200, None).unwrap());
+        assert!(!limiter.memory_growing(300, 2000, None).unwrap());
+
+        assert_eq!(limiter.peaks().wasm_memory.load(Ordering::SeqCst), 300);
     }
 }

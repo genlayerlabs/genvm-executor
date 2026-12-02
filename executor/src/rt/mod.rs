@@ -3,6 +3,7 @@ pub mod errors;
 pub mod fees;
 pub mod memlimiter;
 pub mod supervisor;
+pub mod timing;
 pub mod vm;
 
 use std::sync::Arc;
@@ -17,7 +18,7 @@ pub struct SpawnError {
     state: Box<SpawnErrorState>,
 }
 
-#[derive(Default, Debug, serde::Serialize, genlayer_calldata::Encode)]
+#[derive(Default, Debug, serde::Serialize)]
 pub struct Metrics {
     precompile_hits: genvm_common::stats::metric::Count,
     compiled_modules: genvm_common::stats::metric::Count,
@@ -122,7 +123,22 @@ pub async fn spawn_apply_run(
     supervisor: &Arc<supervisor::Supervisor>,
     vm: Box<wasi::genlayer_sdk::SingleVMData>,
 ) -> std::result::Result<vm::RunResult, anyhow::Error> {
-    match spawn_apply_run_inner(supervisor, vm).await {
+    let kind = format!(
+        "{}/{}",
+        if vm.conf.permissions.deterministic {
+            "det"
+        } else {
+            "nondet"
+        },
+        vm.spawn_kind
+    );
+    let res = timing::measure(
+        &supervisor.shared_data.metrics.timing,
+        &kind,
+        spawn_apply_run_inner(supervisor, vm),
+    )
+    .await;
+    match res {
         Ok(res) => Ok(res),
         Err(SpawnError { error, state }) => {
             let (wasm_store_hashes, vm_data) = match *state {

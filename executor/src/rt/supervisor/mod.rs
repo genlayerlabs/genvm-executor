@@ -89,9 +89,22 @@ impl std::ops::Drop for VMCountDecrementer {
     }
 }
 
+/// Validator nondet tasks that went through the queue
+#[derive(Debug, Default, serde::Serialize)]
+pub struct QueueMetrics {
+    pub tasks: stats::metric::Count,
+    /// From submission until a worker picked the task up
+    pub wait: stats::metric::Time,
+}
+
+type QueuedTask = (
+    std::time::Instant,
+    sync::Lock<NonDetVMTask, VMCountDecrementer>,
+);
+
 struct NondetQueue {
-    sender: tokio_mpmc::Sender<sync::Lock<NonDetVMTask, VMCountDecrementer>>,
-    receiver: tokio_mpmc::Receiver<sync::Lock<NonDetVMTask, VMCountDecrementer>>,
+    sender: tokio_mpmc::Sender<QueuedTask>,
+    receiver: tokio_mpmc::Receiver<QueuedTask>,
     nondet_call_disagree: std::sync::atomic::AtomicU32,
     vm_countdown: genvm_common::sync::Waiter,
     tasks_loop_done: Arc<tokio::sync::RwLock<()>>,
@@ -312,7 +325,7 @@ pub async fn submit_nondet_vm_task(zelf: &Arc<Supervisor>, task: NonDetVMTask) {
     let _ = zelf
         .queue
         .sender
-        .send(sync::Lock::new(task, tok))
+        .send((std::time::Instant::now(), sync::Lock::new(task, tok)))
         .await
         .inspect_err(|e| {
             log_error!(@operator, error:err = e; "failed to submit nondet vm task");
@@ -705,11 +718,14 @@ async fn nondet_vm_processor(
             }
 
             Ok(val) = zelf.queue.receiver.recv() => {
-                let Some(task) = val else {
+                let Some((submitted, task)) = val else {
                     log_debug!("nondet vm processor: all senders closed, exiting");
                     break;
                 };
                 count += 1;
+                let queue_metrics = &zelf.shared_data.metrics.nondet_queue;
+                queue_metrics.tasks.increment();
+                queue_metrics.wait.add(submitted.elapsed());
 
                 let task_done = task.tasks_done.clone();
 

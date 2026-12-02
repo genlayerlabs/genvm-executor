@@ -31,7 +31,7 @@ pub struct Host {
     metrics: sync::DArc<Metrics>,
 }
 
-#[derive(Default, serde::Serialize, Debug, genlayer_calldata::Encode)]
+#[derive(Default, serde::Serialize, Debug)]
 pub struct Metrics {
     pub time: stats::metric::Time,
 }
@@ -746,6 +746,18 @@ impl Host {
         calldata::decode_obj(&reply).context("decoding run_nested result")
     }
 
+    /// Fire-and-forget: the manager acknowledges nothing, and a lost report
+    /// must not fail the run
+    pub fn report_metrics(&mut self, report: &serde_json::Value) -> Result<()> {
+        log_debug!(metrics:serde = report; "report_metrics");
+
+        let data = serde_json::to_vec(report)?;
+        let mut sock = self.lock_sock();
+        sock.write_all(&[host_fns::Methods::ReportMetrics as u8])?;
+        write_slice(&mut **sock, &data)?;
+        Ok(())
+    }
+
     pub fn consume_result(&mut self, res: &Result<FullResult>) -> Result<()> {
         log_trace!("consume_result");
 
@@ -881,6 +893,16 @@ impl MultiHost {
             0
         };
         self.hosts[idx].lock().await
+    }
+
+    /// Like [`Self::lock_for`], but `None` for a method the caller left unmapped
+    /// rather than falling back to host 0
+    pub async fn try_lock_for(
+        &self,
+        method: host_fns::Methods,
+    ) -> Option<tokio::sync::MutexGuard<'_, Host>> {
+        let idx = *self.method_hosts.get(method as usize)?;
+        Some(self.hosts[usize::from(idx)].lock().await)
     }
 
     pub async fn flush_all(&self) -> Result<()> {
