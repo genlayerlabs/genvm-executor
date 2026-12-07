@@ -11,11 +11,11 @@ loads the specific runner versions declared in the contract's dependencies.
 Using Runners
 -------------
 
-In your contract's first line, specify the runner dependency:
+In your contract's first line, specify the runner dependency, with a hash from :doc:`/python-sdk/available-runners`:
 
 .. code-block:: python
 
-   # { "Depends": "py-genlayer:1jb45aa8ynh2a9c9xn3b7qqh8sm5q93hwfp7jqmwsfhh8jpz09h6" }
+   # { "Depends": "py-genlayer:<hash>" }
 
 For multi-file contracts, use ``py-genlayer-multi`` instead.
 

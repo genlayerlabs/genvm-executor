@@ -4,12 +4,11 @@ Functions
 ``storage_read``
 ----------------
 
-Reads data from contract storage at the specified slot and index.
+Reads data from contract storage at the specified slot and index, in deterministic and non-deterministic mode.
 
 Requirements
 ~~~~~~~~~~~~
 
-#. :term:`Sub-VM` must be in deterministic mode
 #. index + buf_len must not exceed the :term:`Storage Slot` length
 
 ``storage_write``
