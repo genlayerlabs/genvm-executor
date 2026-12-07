@@ -104,37 +104,44 @@ pub fn patch_str(
     })
 }
 
-pub fn patch_yaml(
+fn patch_value(
     vars: &HashMap<String, String>,
-    v: serde_yaml::Value,
+    v: serde_json::Value,
     re: &regex::Regex,
-) -> Result<serde_yaml::Value> {
+    expand_keys: bool,
+) -> Result<serde_json::Value> {
+    use serde_json::Value;
+
     Ok(match v {
-        serde_yaml::Value::String(s) => {
-            serde_yaml::Value::String(patch_str(vars, &s, re, usize::MAX)?)
-        }
-        serde_yaml::Value::Sequence(a) => {
-            let res: Result<Vec<serde_yaml::Value>, _> =
-                a.into_iter().map(|a| patch_yaml(vars, a, re)).collect();
-            serde_yaml::Value::Sequence(res?)
-        }
-        serde_yaml::Value::Mapping(ob) => {
-            let res: Result<Vec<(serde_yaml::Value, serde_yaml::Value)>, _> = ob
-                .into_iter()
-                .map(|(k, v)| -> Result<(serde_yaml::Value, serde_yaml::Value)> {
-                    Ok((patch_yaml(vars, k, re)?, patch_yaml(vars, v, re)?))
+        Value::String(s) => Value::String(patch_str(vars, &s, re, usize::MAX)?),
+        Value::Array(a) => Value::Array(
+            a.into_iter()
+                .map(|a| patch_value(vars, a, re, expand_keys))
+                .collect::<Result<_>>()?,
+        ),
+        Value::Object(ob) => Value::Object(
+            ob.into_iter()
+                .map(|(k, v)| {
+                    let k = if expand_keys {
+                        patch_str(vars, &k, re, usize::MAX)?
+                    } else {
+                        k
+                    };
+                    Ok((k, patch_value(vars, v, re, expand_keys)?))
                 })
-                .collect();
-            serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter(res?))
-        }
-        serde_yaml::Value::Tagged(t) => {
-            serde_yaml::Value::Tagged(Box::new(serde_yaml::value::TaggedValue {
-                tag: t.tag.clone(),
-                value: patch_yaml(vars, t.value, re)?,
-            }))
-        }
+                .collect::<Result<_>>()?,
+        ),
         x => x,
     })
+}
+
+/// Like [`patch_json`], but also expands mapping keys
+pub fn patch_config(
+    vars: &HashMap<String, String>,
+    v: serde_json::Value,
+    re: &regex::Regex,
+) -> Result<serde_json::Value> {
+    patch_value(vars, v, re, true)
 }
 
 pub fn patch_json(
@@ -142,24 +149,5 @@ pub fn patch_json(
     v: serde_json::Value,
     re: &regex::Regex,
 ) -> Result<serde_json::Value> {
-    Ok(match v {
-        serde_json::Value::String(s) => {
-            serde_json::Value::String(patch_str(vars, &s, re, usize::MAX)?)
-        }
-        serde_json::Value::Array(a) => {
-            let res: Result<Vec<serde_json::Value>, _> =
-                a.into_iter().map(|a| patch_json(vars, a, re)).collect();
-            serde_json::Value::Array(res?)
-        }
-        serde_json::Value::Object(ob) => {
-            let res: Result<Vec<(String, serde_json::Value)>, _> = ob
-                .into_iter()
-                .map(|(k, v)| -> Result<(String, serde_json::Value)> {
-                    Ok((k, patch_json(vars, v, re)?))
-                })
-                .collect();
-            serde_json::Value::Object(serde_json::Map::from_iter(res?))
-        }
-        x => x,
-    })
+    patch_value(vars, v, re, false)
 }

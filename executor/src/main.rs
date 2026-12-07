@@ -46,7 +46,7 @@ fn main_impl() -> Result<()> {
 
     let config = genvm_common::load_config(HashMap::new(), &args.config)
         .with_context(|| "loading config")?;
-    let mut config: config::Config = serde_yaml::from_value(config)?;
+    let mut config: config::Config = serde_json::from_value(config)?;
 
     if let Some(log_level) = args.log_level {
         config.base.log_level = log_level;

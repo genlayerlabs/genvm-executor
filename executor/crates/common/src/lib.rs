@@ -18,6 +18,7 @@ pub mod stats;
 pub mod sync;
 pub mod templater;
 pub mod version;
+pub mod yaml;
 
 pub mod expr;
 pub use genvm_modules_interfaces::host_fns;
@@ -105,7 +106,7 @@ pub fn populate_default_config_vars(vars: &mut HashMap<String, String>) -> anyho
 pub fn load_config(
     mut vars: HashMap<String, String>,
     path: &str,
-) -> anyhow::Result<serde_yaml::Value> {
+) -> anyhow::Result<serde_json::Value> {
     populate_default_config_vars(&mut vars)?;
 
     let config_path =
@@ -113,8 +114,8 @@ pub fn load_config(
 
     let file =
         std::fs::File::open(&config_path).with_context(|| format!("reading `{config_path}`"))?;
-    let value: serde_yaml::Value = serde_yaml::from_reader(file)?;
-    let patched = templater::patch_yaml(&vars, value, &templater::DOLLAR_UNFOLDER_RE)?;
+    let value: serde_json::Value = yaml::from_reader(file)?;
+    let patched = templater::patch_config(&vars, value, &templater::DOLLAR_UNFOLDER_RE)?;
 
     Ok(patched)
 }

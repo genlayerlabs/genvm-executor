@@ -4,7 +4,7 @@ use primitive_types::U256;
 
 fn default_fees() -> FeesConfig {
     let config: genvm::config::Config =
-        serde_yaml::from_str(include_str!("../install/config/genvm.yaml")).unwrap();
+        genvm_common::yaml::from_str(include_str!("../install/config/genvm.yaml")).unwrap();
     config.fees
 }
 

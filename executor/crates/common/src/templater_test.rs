@@ -99,12 +99,21 @@ fn patch_str_preserves_borrowed_single_pass_and_trusted_callers() {
         serde_json::json!(["${x}"])
     );
     assert_eq!(
-        patch_yaml(
-            &vars,
-            serde_yaml::Value::String("#{x}".to_owned()),
-            &HASH_UNFOLDER_RE
-        )
-        .unwrap(),
-        serde_yaml::Value::String("${x}".to_owned())
+        patch_config(&vars, serde_json::json!("#{x}"), &HASH_UNFOLDER_RE).unwrap(),
+        serde_json::json!("${x}")
+    );
+}
+
+#[test]
+fn patch_config_expands_keys_and_patch_json_does_not() {
+    let vars = HashMap::from([("x".to_owned(), "k".to_owned())]);
+    let input = serde_json::json!({"${x}": ["${x}"]});
+    assert_eq!(
+        patch_config(&vars, input.clone(), &DOLLAR_UNFOLDER_RE).unwrap(),
+        serde_json::json!({"k": ["k"]})
+    );
+    assert_eq!(
+        patch_json(&vars, input, &DOLLAR_UNFOLDER_RE).unwrap(),
+        serde_json::json!({"${x}": ["k"]})
     );
 }

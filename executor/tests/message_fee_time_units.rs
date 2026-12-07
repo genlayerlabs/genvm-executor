@@ -3,9 +3,9 @@ use genvm::rt::fees::DataLimit;
 use primitive_types::U256;
 
 fn default_fees() -> FeesConfig {
-    let config: serde_yaml::Value =
-        serde_yaml::from_str(include_str!("../install/config/genvm.yaml")).unwrap();
-    serde_yaml::from_value(config["fees"].clone()).unwrap()
+    let config: serde_json::Value =
+        genvm_common::yaml::from_str(include_str!("../install/config/genvm.yaml")).unwrap();
+    serde_json::from_value(config["fees"].clone()).unwrap()
 }
 
 fn bucket_totals() -> std::collections::HashMap<String, U256> {
