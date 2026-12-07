@@ -6,7 +6,7 @@ Subject: [PATCH] feat(genvm): configure wasm stack limits
 ---
  crates/cranelift/src/alias_region.rs          |  86 +++++
  crates/cranelift/src/compiler.rs              |  31 --
- crates/cranelift/src/func_environ.rs          | 116 +++++--
+ crates/cranelift/src/func_environ.rs          | 118 +++++--
  .../src/translate/code_translator.rs          | 324 ++++++++++++------
  .../src/translate/func_translator.rs          |  13 +-
  crates/cranelift/src/translate/stack.rs       |  34 +-
@@ -16,7 +16,7 @@ Subject: [PATCH] feat(genvm): configure wasm stack limits
  crates/wasmtime/src/runtime/store.rs          |   5 +-
  crates/wasmtime/src/runtime/vm/vmcontext.rs   |   8 +
  crates/wiggle/generate/src/wasmtime.rs        |  11 +-
- 12 files changed, 479 insertions(+), 183 deletions(-)
+ 12 files changed, 480 insertions(+), 184 deletions(-)
 
 diff --git a/crates/cranelift/src/alias_region.rs b/crates/cranelift/src/alias_region.rs
 index 04ceea0..d1b57c5 100644
@@ -158,7 +158,7 @@ index afa5ab6..5f3fdee 100644
          let mut validator =
              validator.into_validator(mem::take(&mut compiler.cx.validator_allocations));
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index 266938b..dadf341 100644
+index 1aab80f..59a0632 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
 @@ -52,6 +52,14 @@ pub(crate) enum Extension {
@@ -197,7 +197,7 @@ index 266938b..dadf341 100644
  
              stack_switching_handler_list_buffer: None,
              stack_switching_values_buffer: None,
-@@ -5154,25 +5159,42 @@ impl FuncEnvironment<'_> {
+@@ -5221,25 +5226,42 @@ impl FuncEnvironment<'_> {
  
          self.update_state_slot_vmctx(builder);
  
@@ -214,16 +214,7 @@ index 266938b..dadf341 100644
 -            self.trapnz(builder, overflowed, ir::TrapCode::STACK_OVERFLOW);
 -            builder.ins().store(ir::MemFlags::trusted(), new_val, limit_addr, 0);
 -        }
-+            let (new_call_limit, call_limit_exhausted) =
-+                builder.ins().usub_overflow(old_call_limit, one);
-+            self.trapnz(builder, call_limit_exhausted, ir::TrapCode::STACK_OVERFLOW);
-+            self.alias_regions
-+                .store_vmstore_context_call_stack_limit_reverse(
-+                    &mut builder.cursor(),
-+                    vmstore_ctx,
-+                    new_call_limit,
-+                );
- 
+-
 -        if let Some(gv) = self.value_stack_depth_reverse {
 -            if let Some(delta_val) = builder.value_stack_size {
 -                let limit_addr = builder.ins().global_value(self.pointer_type(), gv);
@@ -233,6 +224,16 @@ index 266938b..dadf341 100644
 -                builder.ins().store(ir::MemFlags::trusted(), new_val, limit_addr, 0);
 -            }
 -        }
++            let (new_call_limit, call_limit_exhausted) =
++                builder.ins().usub_overflow(old_call_limit, one);
++            self.trapnz(builder, call_limit_exhausted, ir::TrapCode::STACK_OVERFLOW);
++            self.alias_regions
++                .store_vmstore_context_call_stack_limit_reverse(
++                    &mut builder.cursor(),
++                    vmstore_ctx,
++                    new_call_limit,
++                );
++
 +            let old_value_limit = self
 +                .alias_regions
 +                .vmstore_context_value_stack_limit_reverse(&mut builder.cursor(), vmstore_ctx);
@@ -256,7 +257,7 @@ index 266938b..dadf341 100644
  
          // Additionally we initialize `fuel_var` if it will get used.
          if self.tunables.consume_fuel {
-@@ -5235,22 +5257,44 @@ impl FuncEnvironment<'_> {
+@@ -5302,22 +5324,44 @@ impl FuncEnvironment<'_> {
      }
  
      pub fn before_return(&mut self, builder: &mut FunctionBuilder) {
@@ -1281,7 +1282,7 @@ index bd8f42f..b90a75d 100644
              memory_init_cow,
              other.memory_init_cow,
 diff --git a/crates/wasmtime/src/runtime/func.rs b/crates/wasmtime/src/runtime/func.rs
-index 6eac669..52df36c 100644
+index aecb991..0f22246 100644
 --- a/crates/wasmtime/src/runtime/func.rs
 +++ b/crates/wasmtime/src/runtime/func.rs
 @@ -1511,7 +1511,10 @@ impl<'a, T: 'static> StoreContextMut<'a, T> {
@@ -1305,7 +1306,7 @@ index 6eac669..52df36c 100644
  
      /// We need a pointer to the runtime limits, so we can update them from
      /// `drop`/`exit_wasm`.
-@@ -1688,6 +1693,8 @@ impl EntryStoreContext {
+@@ -1689,6 +1694,8 @@ impl EntryStoreContext {
                      .last_wasm_entry_trap_handler
                      .get(),
                  stack_chain,
@@ -1314,7 +1315,7 @@ index 6eac669..52df36c 100644
                  vm_store_context,
              }
          }
-@@ -1712,6 +1719,10 @@ impl EntryStoreContext {
+@@ -1713,6 +1720,10 @@ impl EntryStoreContext {
              *(*self.vm_store_context).last_wasm_entry_trap_handler.get() =
                  self.last_wasm_entry_trap_handler;
              *(*self.vm_store_context).stack_chain.get() = self.stack_chain.clone();

@@ -45,10 +45,10 @@ index 80dcb86..342489f 100644
  
  #[repr(C)]
 diff --git a/crates/cranelift/src/func_environ.rs b/crates/cranelift/src/func_environ.rs
-index dbe4e3f..266938b 100644
+index f19522c..1aab80f 100644
 --- a/crates/cranelift/src/func_environ.rs
 +++ b/crates/cranelift/src/func_environ.rs
-@@ -5228,9 +5228,9 @@ impl FuncEnvironment<'_> {
+@@ -5295,9 +5295,9 @@ impl FuncEnvironment<'_> {
          self.fuel_save_from_var(builder);
      }
  

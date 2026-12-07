@@ -17,7 +17,7 @@ store after execution finishes.
  2 files changed, 59 insertions(+), 48 deletions(-)
 
 diff --git a/crates/wasmtime/src/runtime/func.rs b/crates/wasmtime/src/runtime/func.rs
-index 86edc98..6eac669 100644
+index 7235085..aecb991 100644
 --- a/crates/wasmtime/src/runtime/func.rs
 +++ b/crates/wasmtime/src/runtime/func.rs
 @@ -1464,7 +1464,9 @@ use std::collections::BTreeMap;
