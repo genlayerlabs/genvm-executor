@@ -106,7 +106,7 @@ genvm-common = { path = "crates/common" }
 # Decides which contract code parses as an archive: change only with an executor version bump
 genvm-stored-zip = { path = "crates/stored-zip" }
 # NOTE: path dependency that climbs UP into the genvm-manager umbrella repo.
-# This executor is checked out at <manager>/executors/v0.4.x/ , so
+# This executor is checked out at <manager>/executors/v0.5.x/ , so
 # ../../../crates/modules-interfaces resolves to <manager>/crates/modules-interfaces .
 # The host<->executor interface lives in the manager (many executors depend on
 # it). The executor is intentionally NOT standalone-buildable on its own.
