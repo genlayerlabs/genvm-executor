@@ -178,4 +178,43 @@ impl super::Supervisor {
             .await?;
         Ok(module)
     }
+
+    /// Registry runners, those listed in `all.json`, are trusted; everything
+    /// else (`chain:`, `custom:`) is user wasm
+    fn is_registry_runner(&self, current: symbol_table::GlobalSymbol) -> bool {
+        runners::verify_runner(current.as_str())
+            .is_some_and(|(id, hash)| self.runner_cache.has_in_all(id, hash))
+    }
+
+    /// [`Self::get_wasm_module`] behind the shape caps and the compile charge to
+    /// `limiter` for user wasm. Both run on every call, before the cache is
+    /// consulted, so their outcome never depends on what is cached
+    pub(crate) async fn instantiable_module(
+        &self,
+        contents: bytes::Bytes,
+        current: symbol_table::GlobalSymbol,
+        path: &str,
+        is_det: bool,
+        limiter: &rt::memlimiter::Limiter,
+    ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
+        if !self.is_registry_runner(current) {
+            let wasm = contents.clone();
+            let shape = run_blocking(move || rt::wasm_shape::check(&wasm))
+                .await
+                .map_err(|e| {
+                    rt::errors::Error::wrap(
+                        abi::consts::VmError::invalid_contract().wasm().validating(),
+                        e,
+                    )
+                })?;
+            let charged =
+                u32::try_from(shape.compile_charge()).is_ok_and(|charge| limiter.consume(charge));
+            if !charged {
+                return Err(
+                    rt::errors::Error::vm(abi::consts::VmError::out_of().memory().val()).into(),
+                );
+            }
+        }
+        self.get_wasm_module(contents, current, path, is_det).await
+    }
 }

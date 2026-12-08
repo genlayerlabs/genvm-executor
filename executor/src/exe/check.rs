@@ -62,6 +62,20 @@ pub fn handle(args: Args, config: config::Config) -> anyhow::Result<()> {
                 );
             }
 
+            // registry runners skip the user wasm caps at run time, so a runner
+            // past them must not ship
+            let archive = runners::Archive::from_zip_bytes(data.into(), u32::MAX)
+                .with_context(|| format!("parsing runner {id}:{hash}"))?;
+            for (name, contents) in archive
+                .data
+                .iter()
+                .filter(|(_, contents)| wasmparser::Parser::is_core_wasm(contents))
+            {
+                genvm::rt::wasm_shape::check(contents).with_context(|| {
+                    format!("checking wasm caps of {name} in runner {id}:{hash}")
+                })?;
+            }
+
             checked += 1;
         }
     }

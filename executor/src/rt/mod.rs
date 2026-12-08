@@ -5,6 +5,7 @@ pub mod memlimiter;
 pub mod supervisor;
 pub mod timing;
 pub mod vm;
+pub mod wasm_shape;
 
 use std::sync::Arc;
 

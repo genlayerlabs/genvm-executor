@@ -4057,6 +4057,21 @@ async fn init_outcome_within(
     entries: &[(&str, &[u8])],
     install_dep: impl FnOnce(&std::path::Path),
 ) -> anyhow::Result<rt::vm::RunOk> {
+    run_init(memory_limit, entries, install_dep, false).await
+}
+
+/// Like [`init_outcome`], but `entries` are the code of the contract being
+/// deployed rather than an installed runner, so its wasm is user wasm
+async fn init_deployed_outcome(entries: &[(&str, &[u8])]) -> anyhow::Result<rt::vm::RunOk> {
+    run_init(u32::MAX, entries, |_| {}, true).await
+}
+
+async fn run_init(
+    memory_limit: u32,
+    entries: &[(&str, &[u8])],
+    install_dep: impl FnOnce(&std::path::Path),
+    deployed: bool,
+) -> anyhow::Result<rt::vm::RunOk> {
     let (base, dep) = (runner_hash(1), runner_hash(2));
     let mut test = EmissionTestContext::build(
         memory_limit,
@@ -4079,9 +4094,25 @@ async fn init_outcome_within(
     std::fs::create_dir_all(dep_path.parent().unwrap()).unwrap();
     install_dep(&dep_path);
 
-    test.context.data.conf.execution.topmost_runner_id = crate::runners::Id::Builtin {
-        name: symbol_table::GlobalSymbol::new(INIT_RUNNER),
-        hash: Bytes32Hash::from_gvm32(&base).unwrap(),
+    let mut deploy_pin = None;
+    test.context.data.conf.execution.topmost_runner_id = if deployed {
+        let archive =
+            crate::runners::Archive::from_zip_bytes(runner_zip(entries).into(), u32::MAX).unwrap();
+        deploy_pin = Some(test.context.data.supervisor.prepopulate_deploy_runner(
+            calldata::Address::zero(),
+            crate::SlotID::ZERO,
+            archive,
+        ));
+        crate::runners::Id::Chain {
+            address: calldata::Address::zero(),
+            on: crate::runners::ChainState::Deploy,
+            slot: crate::SlotID::ZERO,
+        }
+    } else {
+        crate::runners::Id::Builtin {
+            name: symbol_table::GlobalSymbol::new(INIT_RUNNER),
+            hash: Bytes32Hash::from_gvm32(&base).unwrap(),
+        }
     };
     // a whole root page, so writing it does not read the host
     let mut root_page = [0u8; 32];
@@ -4105,6 +4136,8 @@ async fn init_outcome_within(
     // the run future is too large for a test thread stack in debug builds
     let res = Box::pin(rt::spawn_apply_run(&supervisor, Box::new(context.data))).await;
     rt::supervisor::await_nondet_vms(&supervisor).await.unwrap();
+    // the supervisor's teardown asserts that no archive is pinned
+    drop(deploy_pin);
     res.map(|r| r.run_ok)
 }
 
@@ -4252,7 +4285,7 @@ fn push_uleb(out: &mut Vec<u8>, mut v: usize) {
     }
 }
 
-/// Valid wasm whose single `br_table` has more targets than Cranelift compiles
+/// Valid wasm with a single `br_table` of `targets` targets plus the default
 fn wasm_with_br_table(targets: usize) -> Vec<u8> {
     let mut body = vec![0x00, 0x02, 0x40, 0x41, 0x00, 0x0e];
     push_uleb(&mut body, targets);
@@ -4273,7 +4306,8 @@ fn wasm_with_br_table(targets: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn init_compile_failure_after_validation_is_internal() {
+async fn init_registry_compile_failure_after_validation_is_internal() {
+    // a registry runner skips the user wasm caps, so Cranelift sees the br_table
     let wasm = wasm_with_br_table(70_000);
     let res = init_outcome(
         &[
@@ -4284,6 +4318,20 @@ async fn init_compile_failure_after_validation_is_internal() {
     )
     .await;
     assert_internal(res, "compiling wasm");
+}
+
+#[tokio::test]
+async fn init_br_table_past_its_cap_is_wasm_validating() {
+    let wasm = wasm_with_br_table(70_000);
+    let res = init_deployed_outcome(&[
+        ("runner.json", br#"{"StartWasm": "main.wasm"}"#),
+        ("main.wasm", &wasm),
+    ])
+    .await;
+    assert_vm_error(
+        res,
+        public_abi::VmError::invalid_contract().wasm().validating(),
+    );
 }
 
 #[tokio::test]

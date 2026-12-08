@@ -54,6 +54,16 @@ The following operations consume RAM:
   :ref:`gvm-meta-property-custom-runners`). A :term:`sub-VM` holds at most
   :ref:`gvm-def-consts-value-top-limits-max-runners` runners: a load past that
   fails the same way an exhausted budget does, and charges nothing
+- .. _gvm-def-wasm-compile-charge:
+
+  **WASM compilation**: every instantiation of
+  :ref:`user WASM <gvm-def-user-wasm>` costs
+  :ref:`gvm-def-consts-value-memory-limiter-consts-wasm-compile-byte` octets
+  per octet of its code section, the function count included, plus
+  :ref:`gvm-def-consts-value-memory-limiter-consts-wasm-compile-function`
+  octets per function it defines. It is charged on every instantiation, even
+  one that reuses an earlier compilation, and is never charged for shipped
+  packaged runners
 - **Storage writes**: writing to a 32-octet aligned region of a
   :term:`Storage Slot` costs
   :ref:`gvm-def-consts-value-memory-limiter-consts-new-storage-page` octets the

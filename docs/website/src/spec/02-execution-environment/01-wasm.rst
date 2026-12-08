@@ -44,6 +44,64 @@ unrestricted.
 
 :ref:`gvm-def-non-det-mode` does not have these limitations, allowing all floating point operations.
 
+.. _gvm-def-user-wasm:
+
+Module Limits
+-------------
+
+A module that ``LinkWasm`` or ``StartWasm`` takes from a :term:`runner` other
+than a shipped packaged runner (see :ref:`gvm-def-runner-availability`), that
+is from a ``contract``, ``chain:`` or ``custom:`` runner, is *user WASM*. Every
+instantiation of user WASM, whether or not an implementation reuses an earlier
+compilation of it, goes through these steps in order:
+
+#. the module is checked against the limits below. A module past any of them,
+   one that is not a core module, or one whose sections that the limits measure
+   do not parse, fails with
+   :ref:`gvm-def-str-trie-value-vm-error-invalid-contract-wasm-validating` and
+   is not charged
+#. its :ref:`compilation charge <gvm-def-wasm-compile-charge>` is consumed
+#. it is validated, failing with the same error, and instantiated
+
+A shipped packaged runner is neither checked nor charged; each one stays within
+these limits. The limits are:
+
+- module size in octets: :ref:`gvm-def-consts-value-wasm-limits-module-bytes`
+- functions, imported and defined: :ref:`gvm-def-consts-value-wasm-limits-functions`
+- octets of a function body, locals included:
+  :ref:`gvm-def-consts-value-wasm-limits-function-body-bytes`
+- *variables* of a function: :ref:`gvm-def-consts-value-wasm-limits-function-vars`.
+  These are its parameters, its declared locals and the parameters of the block
+  type of every ``block``, ``loop`` and ``if`` in its body
+- a function's variables times its *blocks*, the count of its ``block``,
+  ``loop``, ``if`` and ``else`` instructions:
+  :ref:`gvm-def-consts-value-wasm-limits-function-ssa-cost`; the sum of these
+  over the defined functions:
+  :ref:`gvm-def-consts-value-wasm-limits-module-ssa-cost`
+- parameters and results of a function type:
+  :ref:`gvm-def-consts-value-wasm-limits-type-params` and
+  :ref:`gvm-def-consts-value-wasm-limits-type-results`. A multi-value block
+  type names a function type, so this bounds block types too
+- types: :ref:`gvm-def-consts-value-wasm-limits-types`
+- labels of a ``br_table``, its default included:
+  :ref:`gvm-def-consts-value-wasm-limits-br-table-targets`
+- ``block``, ``loop`` and ``if`` instructions open at once within a function:
+  :ref:`gvm-def-consts-value-wasm-limits-control-nesting`
+- globals, imported and defined: :ref:`gvm-def-consts-value-wasm-limits-globals`
+- imports: :ref:`gvm-def-consts-value-wasm-limits-imports`
+- exports: :ref:`gvm-def-consts-value-wasm-limits-exports`
+- tables, imported and defined: :ref:`gvm-def-consts-value-wasm-limits-tables`
+- the initial and the declared maximum size of each table, and the elements of
+  all element segments together:
+  :ref:`gvm-def-consts-value-wasm-limits-table-elements`
+- data segments: :ref:`gvm-def-consts-value-wasm-limits-data-segments`, and
+  their octets together: :ref:`gvm-def-consts-value-wasm-limits-data-bytes`
+- octets of all custom sections together, names included:
+  :ref:`gvm-def-consts-value-wasm-limits-custom-section-bytes`
+
+Memory size is not limited here; memory pages are charged as RAM (see
+:ref:`gvm-def-ram-consumption`).
+
 Stack Limiting
 --------------
 

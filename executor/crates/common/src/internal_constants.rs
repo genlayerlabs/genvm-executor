@@ -14,6 +14,8 @@ pub mod memory_limiter_consts {
     pub const MESSAGE_FEE_ROTATION_ELEMENT_SIZE: u32 = 128;
     pub const NONDET_OUTPUT_BASE_SIZE: u32 = 128;
     pub const ZIP_FILE_COST: u32 = 128;
+    pub const WASM_COMPILE_BYTE: u32 = 32;
+    pub const WASM_COMPILE_FUNCTION: u32 = 1024;
 }
 
 pub mod top_limits {
@@ -40,6 +42,28 @@ pub mod runner_limits {
     pub const ENV_NAME_LEN: u32 = 128;
     pub const ENV_VALUE_LEN: u32 = 1048576;
     pub const INIT_ACTION_DEPTH: u32 = 128;
+}
+
+pub mod wasm_limits {
+    pub const MODULE_BYTES: u32 = 67108864;
+    pub const FUNCTIONS: u32 = 65536;
+    pub const FUNCTION_BODY_BYTES: u32 = 1048576;
+    pub const FUNCTION_VARS: u32 = 2048;
+    pub const FUNCTION_SSA_COST: u32 = 8388608;
+    pub const MODULE_SSA_COST: u32 = 67108864;
+    pub const TYPE_PARAMS: u32 = 64;
+    pub const TYPE_RESULTS: u32 = 16;
+    pub const TYPES: u32 = 1024;
+    pub const BR_TABLE_TARGETS: u32 = 16384;
+    pub const CONTROL_NESTING: u32 = 1024;
+    pub const GLOBALS: u32 = 256;
+    pub const IMPORTS: u32 = 1024;
+    pub const EXPORTS: u32 = 1024;
+    pub const TABLES: u32 = 4;
+    pub const TABLE_ELEMENTS: u32 = 65536;
+    pub const DATA_SEGMENTS: u32 = 65536;
+    pub const DATA_BYTES: u32 = 33554432;
+    pub const CUSTOM_SECTION_BYTES: u32 = 4194304;
 }
 
 pub const ROOT_RESERVED_LEN: u32 = 69;

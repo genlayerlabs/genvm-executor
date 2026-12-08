@@ -1,5 +1,6 @@
 use super::super::*;
 use crate::wasi::genlayer_sdk::tests::EmissionTestContext;
+use genvm_common::internal_constants::wasm_limits;
 
 const EMPTY_WASM: &[u8] = b"\0asm\x01\0\0\0";
 
@@ -255,5 +256,191 @@ async fn corrupt_precompiled_module_recompiles_only_its_mode() {
     get_module(supervisor, runner, true).await;
     assert_eq!((compiled(true), compiled(false)), (1, 0));
     assert_eq!(module_metric(supervisor, true, "precompile_hits"), 0);
+    fixture.shutdown().await;
+}
+
+// -- user wasm: shape caps and compile charge --
+
+/// One `() -> ()` function whose code section payload is 4 bytes
+const ONE_FUNCTION_WASM: &[u8] =
+    b"\0asm\x01\0\0\0\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a\x04\x01\x02\x00\x0b";
+
+fn one_function_charge() -> u32 {
+    memory_limiter_consts::WASM_COMPILE_BYTE * 4 + memory_limiter_consts::WASM_COMPILE_FUNCTION
+}
+
+/// One function with one i32 local more than `wasm_limits::FUNCTION_VARS`
+fn over_vars_wasm() -> &'static [u8] {
+    let mut body = vec![0x01];
+    let mut locals = wasm_limits::FUNCTION_VARS + 1;
+    loop {
+        let byte = (locals & 0x7f) as u8;
+        locals >>= 7;
+        if locals == 0 {
+            body.push(byte);
+            break;
+        }
+        body.push(byte | 0x80);
+    }
+    body.extend([0x7f, 0x0b]);
+    let mut wasm = b"\0asm\x01\0\0\0\x01\x04\x01\x60\x00\x00\x03\x02\x01\x00\x0a".to_vec();
+    wasm.extend([u8::try_from(body.len() + 2).unwrap(), 0x01]);
+    wasm.push(u8::try_from(body.len()).unwrap());
+    wasm.extend(body);
+    Vec::leak(wasm)
+}
+
+fn user_runner() -> symbol_table::GlobalSymbol {
+    symbol_table::GlobalSymbol::from("custom:runner")
+}
+
+async fn load_with(
+    supervisor: &Supervisor,
+    wasm: &'static [u8],
+    runner: symbol_table::GlobalSymbol,
+    is_det: bool,
+    limiter: &rt::memlimiter::Limiter,
+) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
+    supervisor
+        .instantiable_module(
+            bytes::Bytes::from_static(wasm),
+            runner,
+            MODULE_PATH,
+            is_det,
+            limiter,
+        )
+        .await
+}
+
+fn assert_vm_error(error: anyhow::Error, code: public_abi::VmError) {
+    match rt::errors::unwrap_vm_errors(error.into()).unwrap() {
+        rt::vm::RunOk::VMError(actual, _) => assert_eq!(actual, code),
+        other => panic!("expected {code:?}, got {other:?}"),
+    }
+}
+
+fn charged(limiter: &rt::memlimiter::Limiter) -> u32 {
+    u32::MAX - limiter.get_remaining_memory()
+}
+
+#[tokio::test]
+async fn user_module_is_charged_on_every_instantiation() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    for is_det in [true, false] {
+        for instantiation in 1..=2 {
+            let limiter = rt::memlimiter::Limiter::new();
+            load_with(
+                supervisor,
+                ONE_FUNCTION_WASM,
+                user_runner(),
+                is_det,
+                &limiter,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                charged(&limiter),
+                one_function_charge(),
+                "{} instantiation {instantiation}",
+                mode_name(is_det)
+            );
+        }
+        assert_eq!(module_metric(supervisor, is_det, "compiled_modules"), 1);
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn short_budget_is_out_of_memory_before_compiling() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let limiter = rt::memlimiter::Limiter::with_limit(one_function_charge() - 1);
+    let error = load_with(supervisor, ONE_FUNCTION_WASM, user_runner(), true, &limiter)
+        .await
+        .err()
+        .unwrap();
+    assert_vm_error(error, public_abi::VmError::out_of().memory().val());
+    assert_eq!(limiter.get_remaining_memory(), one_function_charge() - 1);
+    assert_eq!(module_metric(supervisor, true, "compiled_modules"), 0);
+
+    let limiter = rt::memlimiter::Limiter::with_limit(one_function_charge());
+    load_with(supervisor, ONE_FUNCTION_WASM, user_runner(), true, &limiter)
+        .await
+        .unwrap();
+    assert_eq!(limiter.get_remaining_memory(), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn cached_user_module_still_pays_and_still_meets_the_caps() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let limiter = rt::memlimiter::Limiter::new();
+    load_with(supervisor, ONE_FUNCTION_WASM, user_runner(), true, &limiter)
+        .await
+        .unwrap();
+
+    let short = rt::memlimiter::Limiter::with_limit(one_function_charge() - 1);
+    let error = load_with(supervisor, ONE_FUNCTION_WASM, user_runner(), true, &short)
+        .await
+        .err()
+        .unwrap();
+    assert_vm_error(error, public_abi::VmError::out_of().memory().val());
+    assert_eq!(module_metric(supervisor, true, "compiled_modules"), 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn over_cap_user_module_is_rejected_uncharged() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let limiter = rt::memlimiter::Limiter::new();
+    let error = load_with(supervisor, over_vars_wasm(), user_runner(), true, &limiter)
+        .await
+        .err()
+        .unwrap();
+    assert_vm_error(
+        error,
+        public_abi::VmError::invalid_contract().wasm().validating(),
+    );
+    assert_eq!(charged(&limiter), 0);
+    assert_eq!(module_metric(supervisor, true, "compiled_modules"), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn registry_module_is_neither_capped_nor_charged() {
+    let (registry, runner) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    let limiter = rt::memlimiter::Limiter::new();
+    load_with(supervisor, over_vars_wasm(), runner, true, &limiter)
+        .await
+        .unwrap();
+    load_with(supervisor, ONE_FUNCTION_WASM, runner, false, &limiter)
+        .await
+        .unwrap();
+    assert_eq!(charged(&limiter), 0);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn unregistered_builtin_and_chain_runners_are_user_wasm() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let chain = runners::Id::Chain {
+        address: calldata::Address::zero(),
+        on: runners::ChainState::Decided,
+        slot: crate::SlotID::ZERO,
+    }
+    .canonical();
+    for runner in [symbol_table::GlobalSymbol::from("test:runner"), chain] {
+        let limiter = rt::memlimiter::Limiter::new();
+        load_with(supervisor, ONE_FUNCTION_WASM, runner, true, &limiter)
+            .await
+            .unwrap();
+        assert_eq!(charged(&limiter), one_function_charge(), "{runner}");
+    }
     fixture.shutdown().await;
 }

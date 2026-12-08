@@ -188,3 +188,8 @@ Breaking
 #. During its start function and ``_initialize``, a linked module sees the
    process arguments and environment variables added before its ``LinkWasm``;
    environment variables were previously visible only from ``StartWasm``
+#. :ref:`User WASM <gvm-def-user-wasm>` past a module limit fails with
+   :ref:`gvm-def-str-trie-value-vm-error-invalid-contract-wasm-validating`
+   before it is validated. See :doc:`02-execution-environment/01-wasm`
+#. Every instantiation of user WASM consumes its
+   :ref:`compilation charge <gvm-def-wasm-compile-charge>`

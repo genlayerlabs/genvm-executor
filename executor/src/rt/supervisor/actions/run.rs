@@ -58,12 +58,14 @@ impl Ctx<'_, '_> {
             .runner
             .get_file(path)
             .with_ctx(|| format!("getting file {}", user_format(format_args!("{path:?}"))))?;
+        let limiter = self.vm.store.data().limits.clone();
         self.supervisor
-            .get_wasm_module(
+            .instantiable_module(
                 contents,
                 wasm.runner.runner_id(),
                 path,
                 self.vm.config_copy.permissions.deterministic,
+                &limiter,
             )
             .await
             .with_context(|| format!("linking wasm {}", user_format(format_args!("{path:?}"))))

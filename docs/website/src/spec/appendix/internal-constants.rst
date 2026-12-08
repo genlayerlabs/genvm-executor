@@ -85,6 +85,20 @@ zip_file_cost
 
 Value: ``128``
 
+.. _gvm-def-consts-value-memory-limiter-consts-wasm-compile-byte:
+
+wasm_compile_byte
+~~~~~~~~~~~~~~~~~
+
+Value: ``32``
+
+.. _gvm-def-consts-value-memory-limiter-consts-wasm-compile-function:
+
+wasm_compile_function
+~~~~~~~~~~~~~~~~~~~~~
+
+Value: ``1024``
+
 .. _gvm-def-consts-top-limits:
 
 top_limits
@@ -238,6 +252,146 @@ init_action_depth
 ~~~~~~~~~~~~~~~~~
 
 Value: ``128``
+
+.. _gvm-def-consts-wasm-limits:
+
+wasm_limits
+-----------
+
+Type: u32
+
+.. _gvm-def-consts-value-wasm-limits-module-bytes:
+
+module_bytes
+~~~~~~~~~~~~
+
+Value: ``67108864``
+
+.. _gvm-def-consts-value-wasm-limits-functions:
+
+functions
+~~~~~~~~~
+
+Value: ``65536``
+
+.. _gvm-def-consts-value-wasm-limits-function-body-bytes:
+
+function_body_bytes
+~~~~~~~~~~~~~~~~~~~
+
+Value: ``1048576``
+
+.. _gvm-def-consts-value-wasm-limits-function-vars:
+
+function_vars
+~~~~~~~~~~~~~
+
+Value: ``2048``
+
+.. _gvm-def-consts-value-wasm-limits-function-ssa-cost:
+
+function_ssa_cost
+~~~~~~~~~~~~~~~~~
+
+Value: ``8388608``
+
+.. _gvm-def-consts-value-wasm-limits-module-ssa-cost:
+
+module_ssa_cost
+~~~~~~~~~~~~~~~
+
+Value: ``67108864``
+
+.. _gvm-def-consts-value-wasm-limits-type-params:
+
+type_params
+~~~~~~~~~~~
+
+Value: ``64``
+
+.. _gvm-def-consts-value-wasm-limits-type-results:
+
+type_results
+~~~~~~~~~~~~
+
+Value: ``16``
+
+.. _gvm-def-consts-value-wasm-limits-types:
+
+types
+~~~~~
+
+Value: ``1024``
+
+.. _gvm-def-consts-value-wasm-limits-br-table-targets:
+
+br_table_targets
+~~~~~~~~~~~~~~~~
+
+Value: ``16384``
+
+.. _gvm-def-consts-value-wasm-limits-control-nesting:
+
+control_nesting
+~~~~~~~~~~~~~~~
+
+Value: ``1024``
+
+.. _gvm-def-consts-value-wasm-limits-globals:
+
+globals
+~~~~~~~
+
+Value: ``256``
+
+.. _gvm-def-consts-value-wasm-limits-imports:
+
+imports
+~~~~~~~
+
+Value: ``1024``
+
+.. _gvm-def-consts-value-wasm-limits-exports:
+
+exports
+~~~~~~~
+
+Value: ``1024``
+
+.. _gvm-def-consts-value-wasm-limits-tables:
+
+tables
+~~~~~~
+
+Value: ``4``
+
+.. _gvm-def-consts-value-wasm-limits-table-elements:
+
+table_elements
+~~~~~~~~~~~~~~
+
+Value: ``65536``
+
+.. _gvm-def-consts-value-wasm-limits-data-segments:
+
+data_segments
+~~~~~~~~~~~~~
+
+Value: ``65536``
+
+.. _gvm-def-consts-value-wasm-limits-data-bytes:
+
+data_bytes
+~~~~~~~~~~
+
+Value: ``33554432``
+
+.. _gvm-def-consts-value-wasm-limits-custom-section-bytes:
+
+custom_section_bytes
+~~~~~~~~~~~~~~~~~~~~
+
+Value: ``4194304``
 
 .. _gvm-def-const-root-reserved-len:
 
