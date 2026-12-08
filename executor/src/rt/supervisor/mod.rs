@@ -330,17 +330,34 @@ impl Supervisor {
         actions: &runners::InitAction,
         is_det: bool,
     ) -> bool {
-        if self.winch_engines.is_none() {
+        if !actions.starts_own_wasm()
+            || runners::verify_runner(current.as_str())
+                .is_some_and(|(id, hash)| self.runner_cache.has_in_all(id, hash))
+        {
             return false;
         }
-        // Only a lone `StartWasm` is known to be the VM's single module, so
-        // only there can a Winch failure still fall back to Cranelift
-        let runners::InitAction::StartWasm(path) = actions else {
-            return false;
+        let winch = match actions {
+            // Only a lone `StartWasm` is known to be the VM's single module, so
+            // only there can a Winch failure still fall back to Cranelift
+            runners::InitAction::StartWasm(path) => {
+                self.compiles_on_winch(current, arch, path, is_det).await
+            }
+            _ => false,
         };
-        if runners::verify_runner(current.as_str())
-            .is_some_and(|(id, hash)| self.runner_cache.has_in_all(id, hash))
-        {
+        // The stable line the integration harness greps for, one per VM whose
+        // contract ships wasm
+        log_info!(backend = if winch { "winch" } else { "cranelift" }; "wasm backend");
+        winch
+    }
+
+    async fn compiles_on_winch(
+        &self,
+        current: symbol_table::GlobalSymbol,
+        arch: &runners::ArchiveCache,
+        path: &Arc<str>,
+        is_det: bool,
+    ) -> bool {
+        if self.winch_engines.is_none() {
             return false;
         }
         let Ok(contents) = arch.get_file(path) else {

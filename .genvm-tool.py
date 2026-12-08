@@ -21,9 +21,12 @@ def integration():
 		``save-hashes`` — track committed ``.hash`` goldens for this executor
 		line. When false the goldens are neither compared nor created, but the
 		leader-vs-validator/sync comparison still runs.
+		``runtime-compiler-variants`` — run every case whose contract is not
+		python under each ``runtime_compiler`` and compare their hashes.
 	"""
 	return {
 		'save-hashes': True,
+		'runtime-compiler-variants': True,
 	}
 
 

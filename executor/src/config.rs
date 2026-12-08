@@ -94,7 +94,7 @@ pub struct FeesConfig {
 
 /// Backend for wasm that is not precompiled. Deterministic execution results
 /// do not depend on the choice; non-deterministic NaN payloads may.
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Deserialize, clap::ValueEnum, Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum RuntimeCompiler {
     Cranelift,

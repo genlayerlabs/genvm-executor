@@ -266,6 +266,22 @@ impl InitAction {
         self.validate_impl(0)
     }
 
+    /// Whether this starts a module of its own runner rather than only of a
+    /// dependency's, as a python contract does
+    pub fn starts_own_wasm(&self) -> bool {
+        match self {
+            InitAction::StartWasm(_) => true,
+            InitAction::When { action, .. } => action.starts_own_wasm(),
+            InitAction::Seq(actions) => actions.iter().any(Self::starts_own_wasm),
+            InitAction::MapFile { .. }
+            | InitAction::AddEnv { .. }
+            | InitAction::SetArgs(_)
+            | InitAction::Depends(_)
+            | InitAction::LinkWasm(_)
+            | InitAction::With { .. } => false,
+        }
+    }
+
     fn validate_impl(&self, depth: usize) -> core::result::Result<(), InitActionError> {
         if depth >= runner_limits::INIT_ACTION_DEPTH.into_int_comptime() {
             return Err(InitActionError::DepthLimitExceeded);

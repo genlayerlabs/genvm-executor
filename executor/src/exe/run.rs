@@ -99,6 +99,8 @@ pub struct Args {
     module_llm: Option<String>,
     #[clap(long, help = "override web module address from config")]
     module_web: Option<String>,
+    #[clap(long, value_enum, help = "override runtime_compiler from config")]
+    runtime_compiler: Option<config::RuntimeCompiler>,
 }
 
 pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
@@ -114,6 +116,9 @@ pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
     }
     if let Some(web_addr) = &args.module_web {
         config.modules.web.address = web_addr.clone();
+    }
+    if let Some(runtime_compiler) = args.runtime_compiler {
+        config.runtime_compiler = runtime_compiler;
     }
 
     // Read execution data from file path, stdin, or file descriptor
