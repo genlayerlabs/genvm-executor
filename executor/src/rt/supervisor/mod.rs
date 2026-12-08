@@ -224,6 +224,8 @@ pub fn create_engines(
         .wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
         .consume_fuel(false)
         .cranelift_opt_level(wasmtime::OptLevel::None)
+        // one compile is one thread, so its RAM and CPU do not scale with the host
+        .parallel_compilation(false)
         .async_stack_size(8 << 20)
         // memlimiter turns every grow failure into an internal error; these, with
         // MEMORY64 off below, leave only host-side failures to reach it

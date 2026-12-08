@@ -25,6 +25,7 @@ pub struct Metrics {
     compilation_time: genvm_common::stats::metric::Time,
 }
 
+#[derive(Clone)]
 pub struct DetNondet<T> {
     pub det: T,
     pub non_det: T,

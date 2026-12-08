@@ -647,7 +647,8 @@ pub(crate) async fn load_action(
                 charged_size,
                 |max_meta_size| async move {
                     let data = bytes::Bytes::from(
-                        std::fs::read(&path)
+                        tokio::fs::read(&path)
+                            .await
                             .with_ctx(|| format!("reading runner archive for {id}"))?,
                     );
                     runners::Archive::from_zip_bytes(data, max_meta_size)
@@ -927,8 +928,8 @@ impl Ctx<'_, '_> {
         Ok((id, pin))
     }
 
-    fn load_modules(
-        &mut self,
+    async fn load_modules(
+        &self,
         current: symbol_table::GlobalSymbol,
         path: &std::sync::Arc<str>,
     ) -> anyhow::Result<Option<rt::DetNondet<wasmtime::Module>>> {
@@ -977,15 +978,20 @@ impl Ctx<'_, '_> {
             .precompile_hits
             .increment();
 
+        let deserialize = |engine: &wasmtime::Engine, file: std::path::PathBuf| {
+            let engine = engine.clone();
+            super::compilation::run_blocking(move || unsafe {
+                wasmtime::Module::deserialize_file(&engine, &file)
+            })
+        };
+
         Ok(Some(rt::DetNondet {
-            det: unsafe {
-                wasmtime::Module::deserialize_file(&self.supervisor.engines.det, &det_mod)
-            }
-            .with_context(|| format!("deserializing det module {path:?} of {current}"))?,
-            non_det: unsafe {
-                wasmtime::Module::deserialize_file(&self.supervisor.engines.non_det, &non_det_mod)
-            }
-            .with_context(|| format!("deserializing non-det module {path:?} of {current}"))?,
+            det: deserialize(&self.supervisor.engines.det, det_mod)
+                .await
+                .with_context(|| format!("deserializing det module {path:?} of {current}"))?,
+            non_det: deserialize(&self.supervisor.engines.non_det, non_det_mod)
+                .await
+                .with_context(|| format!("deserializing non-det module {path:?} of {current}"))?,
         }))
     }
 
@@ -1006,7 +1012,7 @@ impl Ctx<'_, '_> {
             .wasm_mod_cache
             .wasm_modules_cache
             .get_or_create(wasm_key, || async {
-                match self.load_modules(current, path) {
+                match self.load_modules(current, path).await {
                     Ok(Some(loaded)) => return Ok(loaded),
                     Ok(None) => {}
                     Err(e) => {
@@ -1015,7 +1021,7 @@ impl Ctx<'_, '_> {
                 }
 
                 self.supervisor
-                    .compile_wasm(contents.as_ref(), wasm_key.as_str())
+                    .compile_wasm(contents.clone(), wasm_key.as_str())
                     .await
                     .with_context(|| {
                         format!(

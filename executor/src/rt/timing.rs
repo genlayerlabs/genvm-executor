@@ -34,7 +34,7 @@ pub struct VmTimes {
     pub busy: u64,
     /// Wall time between the first poll and completion
     pub wall: u64,
-    /// `wall - busy`: awaiting modules, sub-VMs or the nondet queue
+    /// `wall - busy`: awaiting modules, sub-VMs, wasm compilation or the nondet queue
     pub wait: u64,
 }
 

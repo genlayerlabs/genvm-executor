@@ -25,9 +25,9 @@ const EMPTY_WASM: &[u8] = b"\0asm\x01\0\0\0";
 async fn assert_compiler_failure_is_internal(det_compiler: bool, nondet_compiler: bool) {
     let fixture = fixture(det_compiler, nondet_compiler).await;
     let supervisor = &fixture.context.data.supervisor;
-    supervisor.validate_wasm(EMPTY_WASM).unwrap();
+    Supervisor::validate_wasm(&supervisor.engines, EMPTY_WASM).unwrap();
     let error = supervisor
-        .compile_wasm(EMPTY_WASM, "test.wasm")
+        .compile_wasm(bytes::Bytes::from_static(EMPTY_WASM), "test.wasm")
         .await
         .err()
         .unwrap();
@@ -50,7 +50,7 @@ async fn invalid_wasm_remains_a_validation_vm_error() {
     let fixture = fixture(true, true).await;
     let supervisor = &fixture.context.data.supervisor;
     let error = supervisor
-        .compile_wasm(b"invalid", "test.wasm")
+        .compile_wasm(bytes::Bytes::from_static(b"invalid"), "test.wasm")
         .await
         .err()
         .unwrap();
@@ -59,7 +59,7 @@ async fn invalid_wasm_remains_a_validation_vm_error() {
         rt::vm::RunOk::VMError(code, _) if code == public_abi::VmError::invalid_contract().wasm().validating())
     );
     assert!(supervisor
-        .compile_wasm(EMPTY_WASM, "test.wasm")
+        .compile_wasm(bytes::Bytes::from_static(EMPTY_WASM), "test.wasm")
         .await
         .is_ok());
 }

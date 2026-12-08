@@ -188,7 +188,8 @@ pub fn run(config: &config::Config) -> anyhow::Result<()> {
     log_info!(cache_dir:? = cache_dir, precompile_dir:? = precompile_dir, registry_dir:? = registry_dir; "information");
 
     let engines = genvm::rt::supervisor::create_engines(|conf| {
-        conf.cranelift_opt_level(wasmtime::OptLevel::Speed);
+        conf.cranelift_opt_level(wasmtime::OptLevel::Speed)
+            .parallel_compilation(true);
         Ok(())
     })?;
 
