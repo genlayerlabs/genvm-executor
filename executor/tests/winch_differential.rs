@@ -353,24 +353,215 @@ async fn bit_exact_float_ops_run_in_deterministic_mode() {
     assert_eq!(outcomes.det, outcomes.non_det);
 }
 
-// --- Modules Winch cannot take ---
+// --- Tail calls ---
 
-#[test]
-fn tail_calls_do_not_compile_with_winch() {
-    let wasm = wat::parse_str(
+#[tokio::test]
+async fn tail_recursion_runs_in_constant_stack() {
+    // Far past the call-depth limit, so every tail call must refund its frame
+    let wat = r#"
+        (module
+          (memory (export "mem") 1 1)
+          (global $depth (export "depth") (mut i32) (i32.const 0))
+          (func $run (export "run") (param i32) (result i32)
+            (global.set $depth (i32.add (global.get $depth) (i32.const 1)))
+            (if (result i32) (local.get 0)
+              (then (return_call $run (i32.sub (local.get 0) (i32.const 1))))
+              (else (global.get $depth)))))
+    "#;
+    let outcomes = assert_same(wat, 100_000).await;
+    assert_eq!(outcomes.det.results, Some(vec![100_001]));
+}
+
+#[tokio::test]
+async fn tail_call_charges_the_callee_after_refunding_the_caller() {
+    // `$light` frames pile up through plain calls; each one tail calls into the
+    // heavy `$heavy`, so the overflow depth is set by refund-then-charge order
+    let wat = format!(
         r#"
         (module
-          (func $f (param i32) (result i32) (local.get 0))
-          (func (export "run") (param i32) (result i32)
-            (return_call $f (local.get 0))))
+          (memory (export "mem") 1 1)
+          (global $depth (export "depth") (mut i32) (i32.const 0))
+          (func $heavy (param i32) {}
+            (call $run (local.get 0)))
+          (func $run (export "run") (param i32) {}
+            (global.set $depth (i32.add (global.get $depth) (i32.const 1)))
+            (return_call $heavy (local.get 0))))
         "#,
-    )
-    .unwrap();
-    let engines = engines();
-    for det in [true, false] {
-        wasmtime::Module::new(engines.cranelift.get(det), &wasm).unwrap();
-        assert!(wasmtime::Module::new(engines.winch.get(det), &wasm).is_err());
+        locals("i64", 1500),
+        locals("i64", 700),
+    );
+    let outcomes = assert_same(&wat, 0).await;
+    for outcome in [outcomes.det, outcomes.non_det] {
+        assert_eq!(outcome.trap, Some(STACK_OVERFLOW), "{outcome:?}");
+        // Only `$heavy` frames stay live: 65535 / ~1502 slots
+        assert_eq!(outcome.depth, Some(44), "{outcome:?}");
     }
+}
+
+#[tokio::test]
+async fn indirect_tail_calls_match() {
+    let wat = r#"
+        (module
+          (memory (export "mem") 1 1)
+          (type $t (func (param i32) (result i32)))
+          (table 2 funcref)
+          (elem (i32.const 0) $even $odd)
+          (func $even (type $t)
+            (if (result i32) (local.get 0)
+              (then (return_call_indirect (type $t)
+                (i32.sub (local.get 0) (i32.const 1)) (i32.const 1)))
+              (else (i32.const 1))))
+          (func $odd (type $t)
+            (if (result i32) (local.get 0)
+              (then (return_call_indirect (type $t)
+                (i32.sub (local.get 0) (i32.const 1)) (i32.const 0)))
+              (else (i32.const 0))))
+          (func (export "run") (param i32) (result i32)
+            (return_call_indirect (type $t) (local.get 0) (i32.const 7))))
+    "#;
+    // Table index 7 is out of bounds: same trap and frames on both backends
+    let outcomes = assert_same(wat, 50_001).await;
+    assert_eq!(outcomes.det.trap, Some(wasmtime::Trap::TableOutOfBounds));
+
+    let ok = wat.replace("(i32.const 7)", "(i32.const 0)");
+    let outcomes = assert_same(&ok, 50_001).await;
+    assert_eq!(outcomes.det.results, Some(vec![0]));
+}
+
+#[tokio::test]
+async fn tail_calls_resize_the_stack_argument_area() {
+    // 12 i64 parameters overflow the argument registers; the chain goes
+    // through 1-, 12- and 3-argument callees with two results
+    let many = "(param i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64)";
+    let sum_of_first_ten = (1..10).fold("(local.get 0)".to_owned(), |expr, i| {
+        format!("(i64.add {expr} (local.get {i}))")
+    });
+    let wat = format!(
+        r#"
+        (module
+          (memory (export "mem") 1 1)
+          (func $sum3 (param i64 i64 i64) (result i64 i64)
+            (i64.add (local.get 0) (i64.add (local.get 1) (local.get 2)))
+            (local.get 2))
+          (func $many {many} (result i64 i64)
+            (return_call $sum3 {sum_of_first_ten} (local.get 10) (local.get 11)))
+          (func $one (param i64) (result i64 i64)
+            (return_call $many
+              (local.get 0) (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4)
+              (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 8) (i64.const 9)
+              (i64.const 10) (i64.const 11)))
+          (func (export "run") (param i32) (result i32) (local $sum i64) (local $last i64)
+            (call $one (i64.extend_i32_s (local.get 0)))
+            (local.set $last)
+            (local.set $sum)
+            (i32.add
+              (i32.mul (i32.wrap_i64 (local.get $sum)) (i32.const 1000))
+              (i32.wrap_i64 (local.get $last)))))
+        "#,
+    );
+    let outcomes = assert_same(&wat, 5).await;
+    assert_eq!(
+        outcomes.det.results,
+        Some(vec![(5 + 45 + 10 + 11) * 1000 + 11])
+    );
+}
+
+#[tokio::test]
+async fn tail_calls_keep_and_shrink_stack_arguments() {
+    // `$acc` tail calls itself with the same 12-slot stack-argument area,
+    // `$wide` shrinks 14 to 12, `$vec` passes v128 values on the stack
+    let i64s = |n: usize| format!("(param {})", "i64 ".repeat(n));
+    let v128s = |n: usize| format!("(param {})", "v128 ".repeat(n));
+    let rotated = (2..13)
+        .map(|i| format!("(local.get {i})"))
+        .collect::<String>();
+    let wat = format!(
+        r#"
+        (module
+          (memory (export "mem") 1 1)
+          (func $acc {acc_params} (result i64)
+            (if (result i64) (i64.eqz (local.get 0))
+              (then (i64.add (local.get 1) (local.get 12)))
+              (else (return_call $acc
+                (i64.sub (local.get 0) (i64.const 1))
+                {rotated}
+                (i64.add (local.get 1) (local.get 0))))))
+          (func $wide {wide_params} (result i64)
+            (return_call $acc
+              (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)
+              (local.get 5) (local.get 6) (local.get 7) (local.get 8) (local.get 9)
+              (local.get 10) (local.get 11) (i64.add (local.get 12) (local.get 13))))
+          (func $vec {vec_params} (result i64)
+            (i64x2.extract_lane 1 (i64x2.add (local.get 9) (local.get 10))))
+          (func $vec_caller {vec_caller_params} (result i64)
+            (return_call $vec
+              (local.get 0) (local.get 1) (local.get 2) (local.get 3) (local.get 4)
+              (local.get 5) (local.get 6) (local.get 7) (local.get 8) (local.get 9)
+              (local.get 10)))
+          (func (export "run") (param i32) (result i32)
+            (i64.add
+              (call $wide (i64.extend_i32_u (local.get 0))
+                (i64.const 1) (i64.const 2) (i64.const 3) (i64.const 4) (i64.const 5)
+                (i64.const 6) (i64.const 7) (i64.const 8) (i64.const 9) (i64.const 10)
+                (i64.const 11) (i64.const 12) (i64.const 13))
+              (call $vec_caller {vectors}))
+            (i32.wrap_i64)))
+        "#,
+        acc_params = i64s(13),
+        wide_params = i64s(14),
+        vec_params = v128s(11),
+        vec_caller_params = v128s(12),
+        vectors = (0..12)
+            .map(|i| format!("(v128.const i64x2 {i} {})", i * 100))
+            .collect::<String>(),
+    );
+    let outcomes = assert_same(&wat, 1000).await;
+    assert!(outcomes.det.results.is_some(), "{:?}", outcomes.det);
+}
+
+#[tokio::test]
+async fn indirect_tail_call_traps_match() {
+    let wat = r#"
+        (module
+          (memory (export "mem") 1 1)
+          (type $t (func (param i32) (result i32)))
+          (type $u (func (param i64) (result i32)))
+          (table 3 funcref)
+          (elem (i32.const 1) $ok $wrong)
+          (func $ok (type $t) (local.get 0))
+          (func $wrong (type $u) (i32.wrap_i64 (local.get 0)))
+          (func (export "run") (param i32) (result i32)
+            (return_call_indirect (type $t) (local.get 0) (local.get 0))))
+    "#;
+    let null = assert_same(wat, 0).await;
+    assert_eq!(null.det.trap, Some(wasmtime::Trap::IndirectCallToNull));
+    let ok = assert_same(wat, 1).await;
+    assert_eq!(ok.det.results, Some(vec![1]));
+    let mismatch = assert_same(wat, 2).await;
+    assert_eq!(mismatch.det.trap, Some(wasmtime::Trap::BadSignature));
+}
+
+#[tokio::test]
+async fn trap_in_a_tail_callee_reports_the_same_frames() {
+    let wat = r#"
+        (module
+          (memory (export "mem") 1 1)
+          (func $leaf (param i32) (result i32) (unreachable))
+          (func $mid (param i32) (result i32)
+            (block (result i32)
+              (local.get 0)
+              (br_if 0 (i32.eqz (local.get 0)))
+              (return_call $leaf)))
+          (func (export "run") (param i32) (result i32)
+            (call $mid (local.get 0))))
+    "#;
+    let outcomes = assert_same(wat, 1).await;
+    assert_eq!(
+        outcomes.det.trap,
+        Some(wasmtime::Trap::UnreachableCodeReached)
+    );
+    // `$mid` is gone from the stack once it tail calls
+    assert_eq!(outcomes.det.frames, vec![0, 2]);
 }
 
 // --- Native stack ---

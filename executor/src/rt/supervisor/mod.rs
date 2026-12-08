@@ -250,8 +250,7 @@ fn create_engine_pair(
 
     base_conf
         .strategy(strategy)
-        // Winch emits no native debug info and has no tail calls; modules that
-        // use them fall back to Cranelift when Winch fails to compile them
+        // Winch emits no native debug info
         .debug_info(!winch)
         .wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
         .consume_fuel(false)
@@ -270,7 +269,7 @@ fn create_engine_pair(
         );
 
     base_conf
-        .wasm_tail_call(!winch)
+        .wasm_tail_call(true)
         .wasm_bulk_memory(true)
         .wasm_simd(true)
         .relaxed_simd_deterministic(true)
