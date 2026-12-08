@@ -1,0 +1,2378 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kp2pml30 <kp2pml30@gmail.com>
+Date: Tue, 8 Dec 2026 22:34:50 +0900
+Subject: [PATCH] =?UTF-8?q?feat(wasm):=20support=20tail=20calls=20under=20?=
+ =?UTF-8?q?winch=20=E2=9C=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Backports upstream c46ba021 (Winch tail calls with callee cleanup) and its
+aarch64 frame-pointer fix 6e5693ab. A Winch tail call gives back the caller's
+call-depth and value-slot charge before the jump, as the Cranelift translator
+does, and the callee charges its own frame on entry.
+---
+ cranelift/codegen/src/isa/aarch64/abi.rs      |  11 +-
+ cranelift/codegen/src/isa/call_conv.rs        |  12 +-
+ cranelift/codegen/src/isa/x64/abi.rs          |   8 +-
+ cranelift/codegen/src/machinst/abi.rs         |   5 +-
+ crates/wasmtime/src/config.rs                 |   3 +-
+ tests/all/main.rs                             |   1 +
+ tests/all/winch_tail_calls.rs                 | 406 ++++++++++++++++++
+ .../aarch64/return_call/empty_callee.wat      | 139 ++++++
+ .../tail-call/argument-area-resize.wast       | 171 ++++++++
+ .../tail-call/bounded-recursion.wast          |  29 ++
+ tests/misc_testsuite/tail-call/imports.wast   |  18 +
+ .../tail-call/indirect-traps.wast             |  20 +
+ .../tail-call/reachable-joins.wast            | 150 +++++++
+ tests/misc_testsuite/tail-call/returns.wast   |  50 +++
+ winch/codegen/src/codegen/call.rs             | 225 ++++++++--
+ winch/codegen/src/codegen/error.rs            |   7 +
+ winch/codegen/src/codegen/mod.rs              |  45 +-
+ winch/codegen/src/isa/aarch64/asm.rs          |  32 +-
+ winch/codegen/src/isa/aarch64/masm.rs         | 163 ++++++-
+ winch/codegen/src/isa/mod.rs                  |   5 +-
+ winch/codegen/src/isa/x64/address.rs          |   8 +
+ winch/codegen/src/isa/x64/asm.rs              |  40 +-
+ winch/codegen/src/isa/x64/masm.rs             | 156 ++++++-
+ winch/codegen/src/masm.rs                     |  42 +-
+ winch/codegen/src/visitor.rs                  |  56 +++
+ 25 files changed, 1729 insertions(+), 73 deletions(-)
+ create mode 100644 tests/all/winch_tail_calls.rs
+ create mode 100644 tests/disas/winch/aarch64/return_call/empty_callee.wat
+ create mode 100644 tests/misc_testsuite/tail-call/argument-area-resize.wast
+ create mode 100644 tests/misc_testsuite/tail-call/bounded-recursion.wast
+ create mode 100644 tests/misc_testsuite/tail-call/imports.wast
+ create mode 100644 tests/misc_testsuite/tail-call/indirect-traps.wast
+ create mode 100644 tests/misc_testsuite/tail-call/reachable-joins.wast
+ create mode 100644 tests/misc_testsuite/tail-call/returns.wast
+
+diff --git a/cranelift/codegen/src/isa/aarch64/abi.rs b/cranelift/codegen/src/isa/aarch64/abi.rs
+index 806ad15..37770b1 100644
+--- a/cranelift/codegen/src/isa/aarch64/abi.rs
++++ b/cranelift/codegen/src/isa/aarch64/abi.rs
+@@ -713,10 +713,13 @@ impl ABIMachineSpec for AArch64MachineDeps {
+             });
+         }
+ 
+-        if call_conv == isa::CallConv::Tail && frame_layout.tail_args_size > 0 {
+-            insts.extend(Self::gen_sp_reg_adjust(
+-                frame_layout.tail_args_size.try_into().unwrap(),
+-            ));
++        let callee_pop_size = match call_conv {
++            isa::CallConv::Tail => frame_layout.tail_args_size,
++            isa::CallConv::Winch => frame_layout.incoming_args_size,
++            _ => 0,
++        };
++        if callee_pop_size > 0 {
++            insts.extend(Self::gen_sp_reg_adjust(callee_pop_size.try_into().unwrap()));
+         }
+ 
+         insts
+diff --git a/cranelift/codegen/src/isa/call_conv.rs b/cranelift/codegen/src/isa/call_conv.rs
+index 6eb1a5e..6b9e553 100644
+--- a/cranelift/codegen/src/isa/call_conv.rs
++++ b/cranelift/codegen/src/isa/call_conv.rs
+@@ -37,11 +37,15 @@ pub enum CallConv {
+     AppleAarch64,
+     /// Specialized convention for the probestack function.
+     Probestack,
+-    /// The winch calling convention, not ABI-stable.
++    /// Internal calling convention for Winch-generated functions.
++    /// Cranelift-generated trampolines use the same convention to
++    /// interoperate with them. This convention is not ABI-stable.
+     ///
+-    /// The main difference to SystemV is that the winch calling convention
+-    /// defines no callee-save registers, and restricts the number of return
+-    /// registers to one integer, and one floating point.
++    /// Callees reclaim their aligned incoming stack-argument area
++    /// before returning.
++    ///
++    /// Only the last result is returned in a register; any preceding
++    /// results are written to the return area in memory.
+     Winch,
+     /// Calling convention optimized for callsite efficiency, at the
+     /// cost of the callee. It does so by not clobbering any
+diff --git a/cranelift/codegen/src/isa/x64/abi.rs b/cranelift/codegen/src/isa/x64/abi.rs
+index 81e87f8..3f8037a 100644
+--- a/cranelift/codegen/src/isa/x64/abi.rs
++++ b/cranelift/codegen/src/isa/x64/abi.rs
+@@ -595,10 +595,10 @@ impl ABIMachineSpec for X64ABIMachineSpec {
+         frame_layout: &FrameLayout,
+     ) -> SmallInstVec<Self::I> {
+         // Emit return instruction.
+-        let stack_bytes_to_pop = if call_conv == CallConv::Tail {
+-            frame_layout.tail_args_size
+-        } else {
+-            0
++        let stack_bytes_to_pop = match call_conv {
++            CallConv::Tail => frame_layout.tail_args_size,
++            CallConv::Winch => frame_layout.incoming_args_size,
++            _ => 0,
+         };
+         let inst = if stack_bytes_to_pop == 0 {
+             asm::inst::retq_zo::new().into()
+diff --git a/cranelift/codegen/src/machinst/abi.rs b/cranelift/codegen/src/machinst/abi.rs
+index 1b8b417..32ea839 100644
+--- a/cranelift/codegen/src/machinst/abi.rs
++++ b/cranelift/codegen/src/machinst/abi.rs
+@@ -2137,8 +2137,9 @@ impl<M: ABIMachineSpec> Callee<M> {
+         // after the register allocator has run and thus cannot have register allocator-inserted
+         // references to SP offsets.)
+ 
+-        let callee_pop_size = if callee_conv == isa::CallConv::Tail {
+-            // The tail calling convention has callees pop stack arguments.
++        let callee_pop_size = if matches!(callee_conv, isa::CallConv::Tail | isa::CallConv::Winch) {
++            // The tail and Winch calling conventions have callees pop stack
++            // arguments.
+             stack_arg_space
+         } else {
+             0
+diff --git a/crates/wasmtime/src/config.rs b/crates/wasmtime/src/config.rs
+index ec22b1c..abc67be 100644
+--- a/crates/wasmtime/src/config.rs
++++ b/crates/wasmtime/src/config.rs
+@@ -949,7 +949,7 @@ impl Config {
+     /// programs to implement some recursive algorithms with *O(1)* stack space
+     /// usage.
+     ///
+-    /// This is `true` by default except when the Winch compiler is enabled.
++    /// This is `true` by default.
+     ///
+     /// [WebAssembly tail calls proposal]: https://github.com/WebAssembly/tail-call
+     pub fn wasm_tail_call(&mut self, enable: bool) -> &mut Self {
+@@ -2505,7 +2505,6 @@ impl Config {
+                 unsupported |= WasmFeatures::GC
+                     | WasmFeatures::FUNCTION_REFERENCES
+                     | WasmFeatures::RELAXED_SIMD
+-                    | WasmFeatures::TAIL_CALL
+                     | WasmFeatures::GC_TYPES
+                     | WasmFeatures::EXCEPTIONS
+                     | WasmFeatures::LEGACY_EXCEPTIONS
+diff --git a/tests/all/main.rs b/tests/all/main.rs
+index 97fc146..b85780e 100644
+--- a/tests/all/main.rs
++++ b/tests/all/main.rs
+@@ -68,6 +68,7 @@ mod traps;
+ mod types;
+ mod wait_notify;
+ mod winch_engine_features;
++mod winch_tail_calls;
+ 
+ /// A helper to compile a module in a new store with reference types enabled.
+ pub(crate) fn ref_types_module(
+diff --git a/tests/all/winch_tail_calls.rs b/tests/all/winch_tail_calls.rs
+new file mode 100644
+index 0000000..6751ed0
+--- /dev/null
++++ b/tests/all/winch_tail_calls.rs
+@@ -0,0 +1,406 @@
++//! Tail-call returns, synchronous frame walking, and recovery after traps.
++use std::panic::{AssertUnwindSafe, catch_unwind};
++use wasmtime::*;
++
++use wasmtime_test_macros::wasmtime_test;
++
++#[wasmtime_test(wasm_features(tail_call))]
++#[cfg_attr(miri, ignore)]
++fn tail_calls_to_host_functions(config: &mut Config) -> Result<()> {
++    let engine = Engine::new(&config)?;
++    let module = Module::new(
++        &engine,
++        r#"(module
++            (type $no-args (func (result i32)))
++            (type $with-args (func (param i32 i32 i32 i32 i32) (result i32)))
++            (import "" "no-args" (func $no-args (type $no-args)))
++            (import "" "with-args" (func $with-args (type $with-args)))
++            (table funcref (elem $no-args $with-args))
++            (func (export "direct-no-args") (result i32)
++                return_call $no-args)
++            (func (export "indirect-no-args") (result i32)
++                i32.const 0
++                return_call_indirect (type $no-args))
++            (func (export "direct-with-args") (param i32) (result i32)
++                local.get 0
++                i32.const 2
++                i32.const 3
++                i32.const 4
++                i32.const 5
++                return_call $with-args)
++            (func (export "indirect-with-args") (param i32) (result i32)
++                local.get 0
++                i32.const 2
++                i32.const 3
++                i32.const 4
++                i32.const 5
++                i32.const 1
++                return_call_indirect (type $with-args)))"#,
++    )?;
++    let mut store = Store::new(&engine, ());
++    let no_args = Func::wrap(&mut store, || 42i32);
++    let with_args = Func::wrap(&mut store, |first: i32, _: i32, _: i32, _: i32, _: i32| {
++        first
++    });
++    let instance = Instance::new(&mut store, &module, &[no_args.into(), with_args.into()])?;
++    for name in ["direct-no-args", "indirect-no-args"] {
++        let run = instance.get_typed_func::<(), i32>(&mut store, name)?;
++        assert_eq!(run.call(&mut store, ())?, 42);
++    }
++    for name in ["direct-with-args", "indirect-with-args"] {
++        let run = instance.get_typed_func::<i32, i32>(&mut store, name)?;
++        assert_eq!(run.call(&mut store, 84)?, 84);
++    }
++    Ok(())
++}
++
++#[wasmtime_test(wasm_features(tail_call))]
++#[cfg_attr(miri, ignore)]
++fn tail_calls_skip_unreachable_loops(config: &mut Config) -> Result<()> {
++    for (fuel, epoch) in [(true, false), (false, true), (true, true)] {
++        let mut config = config.clone();
++        config.consume_fuel(fuel).epoch_interruption(epoch);
++        let engine = Engine::new(&config)?;
++        for call in [
++            "return_call $leaf",
++            "i32.const 0 return_call_indirect (type $t)",
++        ] {
++            let module = Module::new(
++                &engine,
++                format!(
++                    r#"(module
++                        (type $t (func (result i32)))
++                        (import "" "interrupt" (func $interrupt))
++                        (func $leaf (type $t) i32.const 42)
++                        (table funcref (elem $leaf))
++                        ;; Tail recursion followed by an unreachable loop.
++                        (func $recursive return_call $recursive (loop))
++                        (func (export "run") (param i32) (result i32)
++                            local.get 0
++                            if
++                                {call}
++                                (loop (loop))
++                            end
++                            ;; The join restores reachability and the frame.
++                            (loop)
++                            i32.const 7)
++                        (func (export "interrupt") (param i32) (result i32)
++                            local.get 0
++                            if
++                                {call}
++                                (loop)
++                            end
++                            call $interrupt
++                            ;; This reachable loop must still check for interruption.
++                            (loop)
++                            i32.const 7))"#
++                ),
++            )?;
++            let mut store = Store::new(&engine, ());
++            if fuel {
++                store.set_fuel(1_000_000)?;
++            }
++            if epoch {
++                store.set_epoch_deadline(1);
++            }
++            let interrupt = Func::wrap(
++                &mut store,
++                move |mut caller: Caller<'_, ()>| -> Result<()> {
++                    if fuel {
++                        caller.set_fuel(0)?;
++                    } else {
++                        caller.engine().increment_epoch();
++                    }
++                    Ok(())
++                },
++            );
++            let instance = Instance::new(&mut store, &module, &[interrupt.into()])?;
++            let run = instance.get_typed_func::<i32, i32>(&mut store, "run")?;
++            assert_eq!(run.call(&mut store, 1)?, 42);
++            assert_eq!(run.call(&mut store, 0)?, 7);
++            let interrupt = instance.get_typed_func::<i32, i32>(&mut store, "interrupt")?;
++            assert_eq!(interrupt.call(&mut store, 1)?, 42);
++            let trap = interrupt
++                .call(&mut store, 0)
++                .unwrap_err()
++                .downcast::<Trap>()?;
++            assert_eq!(
++                trap,
++                if fuel {
++                    Trap::OutOfFuel
++                } else {
++                    Trap::Interrupt
++                }
++            );
++        }
++    }
++    Ok(())
++}
++
++// Keep an operand live across each call and consume every argument and result.
++// This exercises combined padding/spill cleanup as well as the stack-result
++// path, where result movement must precede the final cleanup.
++#[wasmtime_test]
++#[cfg_attr(miri, ignore)]
++fn cleanup_preserves_live_values(config: &mut Config) -> Result<()> {
++    config.wasm_tail_call(false);
++    let engine = Engine::new(config)?;
++    for n in [0, 1, 5, 10, 32, 64, 80] {
++        for multi in [false, true] {
++            let params = " i64".repeat(n);
++            let sum = (0..n)
++                .map(|i| format!("local.get {i} i64.add "))
++                .collect::<String>();
++            let args = (1..=n)
++                .map(|i| format!("local.get 0 i64.const {i} i64.add "))
++                .collect::<String>();
++            let results = if multi { "i64 i64 f64" } else { "i64" };
++            let extra = if multi {
++                "i64.const 123 f64.const 3.5"
++            } else {
++                ""
++            };
++            let consume = if multi {
++                "i64.trunc_f64_s i64.add i64.add"
++            } else {
++                ""
++            };
++            let mut store = Store::new(&engine, ());
++            let provider = Module::new(
++                &engine,
++                format!(
++                    "(module (func (export \"leaf\") (param {params}) (result {results})
++                    i64.const 0 {sum} {extra}))"
++                ),
++            )?;
++            let provider = Instance::new(&mut store, &provider, &[])?;
++            let imported = provider.get_func(&mut store, "leaf").unwrap();
++            let module = Module::new(
++                &engine,
++                format!(
++                    r#"(module
++                (type $t (func (param {params}) (result {results})))
++                (import "p" "leaf" (func $imported (type $t)))
++                (func $local (type $t) i64.const 0 {sum} {extra})
++                (table funcref (elem $local $imported))
++                (func (export "local") (param i64) (result i64)
++                    local.get 0 {args} call $local {consume} i64.add)
++                (func (export "imported") (param i64) (result i64)
++                    local.get 0 {args} call $imported {consume} i64.add)
++                (func (export "indirect") (param i64 i32) (result i64)
++                    local.get 0 {args} local.get 1 call_indirect (type $t)
++                    {consume} i64.add))"#
++                ),
++            )?;
++            let instance = Instance::new(&mut store, &module, &[imported.into()])?;
++            let local = instance.get_typed_func::<i64, i64>(&mut store, "local")?;
++            let imported = instance.get_typed_func::<i64, i64>(&mut store, "imported")?;
++            let indirect = instance.get_typed_func::<(i64, i32), i64>(&mut store, "indirect")?;
++            for seed in [-17, 0, 42] {
++                let n = n as i64;
++                let expected = (n + 1) * seed + n * (n + 1) / 2 + if multi { 126 } else { 0 };
++                for _ in 0..3 {
++                    assert_eq!(local.call(&mut store, seed)?, expected);
++                    assert_eq!(imported.call(&mut store, seed)?, expected);
++                    assert_eq!(indirect.call(&mut store, (seed, 0))?, expected);
++                    assert_eq!(indirect.call(&mut store, (seed, 1))?, expected);
++                }
++            }
++        }
++    }
++    Ok(())
++}
++
++#[derive(Default)]
++struct State {
++    mode: u32,
++    captures: Vec<Vec<String>>,
++}
++
++fn names(bt: &WasmBacktrace) -> Vec<String> {
++    bt.frames()
++        .iter()
++        .map(|f| f.func_name().unwrap_or("?").to_owned())
++        .collect()
++}
++
++#[wasmtime_test(wasm_features(tail_call))]
++#[cfg_attr(miri, ignore)]
++fn returns_and_traps(config: &mut Config) -> Result<()> {
++    for fuel in [false, true] {
++        let mut config = config.clone();
++        config.consume_fuel(fuel);
++        config.max_wasm_stack(64 * 1024);
++        let engine = Engine::new(&config)?;
++        // Cover register and stack arguments, AArch64's signed load/store-offset
++        // boundary, and entry-SP deltas beyond a single add/sub immediate.
++        for n in [0, 1, 5, 10, 32, 38, 39, 40, 64, 80, 528] {
++            let params = " i64".repeat(n);
++            let args = (1..=n)
++                .map(|i| format!("i64.const {i} "))
++                .collect::<String>();
++            let gets = (0..n)
++                .map(|i| format!("local.get {i} "))
++                .collect::<String>();
++            let sum = (0..n)
++                .map(|i| format!("local.get {i} i64.add "))
++                .collect::<String>();
++            let provider = format!(
++                r#"(module
++                (import "h" "observe" (func $observe))
++                (func $reenter (export "reenter") (param {params}) (result i64)
++                    i64.const 0 {sum})
++                (func $leaf (export "leaf") (param {params}) (result i64 i64 f64)
++                    {gets} call $reenter drop
++                    call $observe
++                    i64.const 0 {sum} i64.const 123 f64.const 3.5))"#
++            );
++            for indirect in [false, true] {
++                for tail in [false, true] {
++                    let mut store = Store::new(&engine, State::default());
++                    if fuel {
++                        store.set_fuel(1_000_000_000)?;
++                    }
++                    let observe = Func::wrap(
++                        &mut store,
++                        move |mut caller: Caller<'_, State>| -> Result<()> {
++                            let bt = names(&WasmBacktrace::force_capture(&mut caller));
++                            caller.data_mut().captures.push(bt);
++                            match caller.data().mode {
++                                1 => bail!("expected host error"),
++                                2 => panic!("expected host panic"),
++                                3 => {
++                                    let f =
++                                        caller.get_export("reenter").unwrap().into_func().unwrap();
++                                    let input =
++                                        (1..=n).map(|i| Val::I64(i as i64)).collect::<Vec<_>>();
++                                    let mut result = [Val::I64(0)];
++                                    f.call(&mut caller, &input, &mut result)?;
++                                    assert_eq!(result[0].i64(), Some((n * (n + 1) / 2) as i64));
++                                    let bt = names(&WasmBacktrace::force_capture(&mut caller));
++                                    caller.data_mut().captures.push(bt);
++                                }
++                                _ => {}
++                            }
++                            Ok(())
++                        },
++                    );
++                    let provider = Instance::new(
++                        &mut store,
++                        &Module::new(&engine, &provider)?,
++                        &[observe.into()],
++                    )?;
++                    let leaf = provider.get_func(&mut store, "leaf").unwrap();
++                    let op = if tail { "return_call" } else { "call" };
++                    let leaf_call = if indirect {
++                        format!("i32.const 0 {op}_indirect (type $t)")
++                    } else {
++                        format!("{op} $leaf")
++                    };
++                    let source = format!(
++                        r#"(module
++                        (type $t (func (param {params}) (result i64 i64 f64)))
++                        (import "p" "leaf" (func $leaf (type $t)))
++                        (table 1 funcref) (elem (i32.const 0) $leaf)
++                        (func $thin (result i64 i64 f64) {args} {leaf_call})
++                        (func $wide (param {params}) (result i64 i64 f64) {op} $thin)
++                        (func $run (export "run") (result i64 i64 f64) {args} call $wide)
++                        (func $after (export "after") call $run drop drop drop unreachable))"#
++                    );
++                    let module = Module::new(&engine, &source)?;
++                    let instance = Instance::new(&mut store, &module, &[leaf.into()])?;
++                    let run = instance.get_typed_func::<(), (i64, i64, f64)>(&mut store, "run")?;
++                    let after = instance.get_typed_func::<(), ()>(&mut store, "after")?;
++                    let expected_frames = if tail {
++                        vec!["leaf", "run"]
++                    } else {
++                        vec!["leaf", "thin", "wide", "run"]
++                    };
++                    for _ in 0..2 {
++                        for mode in [0, 1, 2, 3] {
++                            store.data_mut().mode = mode;
++                            store.data_mut().captures.clear();
++                            match mode {
++                                1 => {
++                                    let err = run.call(&mut store, ()).unwrap_err();
++                                    assert!(format!("{err:#}").contains("expected host error"));
++                                    assert_eq!(
++                                        names(err.downcast_ref::<WasmBacktrace>().unwrap()),
++                                        expected_frames
++                                    );
++                                }
++                                2 => {
++                                    let panic =
++                                        catch_unwind(AssertUnwindSafe(|| run.call(&mut store, ())))
++                                            .unwrap_err();
++                                    assert_eq!(
++                                        panic.downcast_ref::<&str>(),
++                                        Some(&"expected host panic")
++                                    );
++                                }
++                                _ => assert_eq!(
++                                    run.call(&mut store, ())?,
++                                    ((n * (n + 1) / 2) as i64, 123, 3.5)
++                                ),
++                            }
++                            assert_eq!(store.data().captures.len(), if mode == 3 { 2 } else { 1 });
++                            for frames in &store.data().captures {
++                                assert_eq!(*frames, expected_frames);
++                            }
++                        }
++                        store.data_mut().mode = 0;
++                        let err = after.call(&mut store, ()).unwrap_err();
++                        assert_eq!(
++                            err.downcast_ref::<Trap>(),
++                            Some(&Trap::UnreachableCodeReached)
++                        );
++                        assert_eq!(
++                            names(err.downcast_ref::<WasmBacktrace>().unwrap()),
++                            ["after"]
++                        );
++                    }
++                }
++            }
++        }
++        // Ordinary recursion must trap; equivalent tail recursion must not grow
++        // the stack. A successful subsequent call checks trap-state restoration.
++        let args = " i64.const 7".repeat(12);
++        let params = " i64".repeat(12);
++        let gets = (1..=12)
++            .map(|i| format!("local.get {i} "))
++            .collect::<String>();
++        let source = format!(
++            r#"(module
++            (func $ordinary (param i32 {params}) (result i32)
++                local.get 0 i32.eqz if (result i32) i32.const 42 else
++                    local.get 0 i32.const 1 i32.sub {gets} call $ordinary
++                end)
++            (func $tail (param i32 {params}) (result i32)
++                local.get 0 i32.eqz if (result i32) i32.const 42 else
++                    local.get 0 i32.const 1 i32.sub {gets} return_call $tail
++                end)
++            (func (export "ordinary") (param i32) (result i32) local.get 0 {args} call $ordinary)
++            (func (export "tail") (param i32) (result i32) local.get 0 {args} call $tail))"#
++        );
++        let mut store = Store::new(&engine, ());
++        if fuel {
++            store.set_fuel(1_000_000_000)?;
++        }
++        let instance = Instance::new(&mut store, &Module::new(&engine, source)?, &[])?;
++        let ordinary = instance.get_typed_func::<i32, i32>(&mut store, "ordinary")?;
++        let tail = instance.get_typed_func::<i32, i32>(&mut store, "tail")?;
++        for _ in 0..10 {
++            let err = ordinary.call(&mut store, 100_000).unwrap_err();
++            assert_eq!(err.downcast_ref::<Trap>(), Some(&Trap::StackOverflow));
++            assert!(
++                !err.downcast_ref::<WasmBacktrace>()
++                    .unwrap()
++                    .frames()
++                    .is_empty()
++            );
++            assert_eq!(tail.call(&mut store, 100_000)?, 42);
++            assert_eq!(ordinary.call(&mut store, 2)?, 42);
++        }
++    }
++    Ok(())
++}
+diff --git a/tests/disas/winch/aarch64/return_call/empty_callee.wat b/tests/disas/winch/aarch64/return_call/empty_callee.wat
+new file mode 100644
+index 0000000..42494f8
+--- /dev/null
++++ b/tests/disas/winch/aarch64/return_call/empty_callee.wat
+@@ -0,0 +1,139 @@
++;;! target = "aarch64"
++;;! test = "winch"
++;;! flags = "-W tail-call=y"
++;;! filter = "tail_caller"
++
++;; The caller has stack arguments, but the tail callee has none. Restore the
++;; saved FP before advancing SP past the old frame (issue #14503).
++(module
++  (func $leaf (param i32) (result i32) local.get 0)
++  (func $tail_caller (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32)
++      (result i32)
++    local.get 0
++    return_call $leaf)
++
++  ;; The entry-SP offset exceeds the 12-bit add-immediate range.
++  (func $tail_caller_large (param
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++    i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64 i64
++  ) (result i32)
++    i32.const 42
++    return_call $leaf))
++;; wasm[0]::function[1]::tail_caller:
++;;       stp     x29, x30, [sp, #-0x10]!
++;;       mov     x29, sp
++;;       str     x28, [sp, #-0x10]!
++;;       mov     x28, sp
++;;       ldur    x16, [x0, #8]
++;;       ldur    x16, [x16, #0x18]
++;;       mov     x17, #0
++;;       movk    x17, #0x2c
++;;       add     x16, x16, x17
++;;       cmp     sp, x16
++;;       b.lo    #0x128
++;;   ac: mov     x9, x0
++;;       sub     x28, x28, #0x28
++;;       mov     sp, x28
++;;       stur    x0, [x28, #0x20]
++;;       stur    x1, [x28, #0x18]
++;;       stur    w2, [x28, #0x14]
++;;       stur    w3, [x28, #0x10]
++;;       stur    w4, [x28, #0xc]
++;;       stur    w5, [x28, #8]
++;;       stur    w6, [x28, #4]
++;;       stur    w7, [x28]
++;;       ldur    w16, [x28, #0x14]
++;;       sub     x28, x28, #4
++;;       mov     sp, x28
++;;       stur    w16, [x28]
++;;       mov     x0, x9
++;;       mov     x1, x9
++;;       ldur    w2, [x28]
++;;       ldur    x28, [x29, #-0x10]
++;;       ldur    x30, [x29, #8]
++;;       add     x16, x29, #0x40
++;;       ldur    x29, [x29]
++;;       mov     sp, x16
++;;       b       #0
++;;  10c: add     x28, x28, #0x28
++;;       mov     sp, x28
++;;       mov     sp, x28
++;;       ldr     x28, [sp], #0x10
++;;       ldp     x29, x30, [sp], #0x10
++;;       add     sp, sp, #0x30
++;;       ret
++;;  128: udf     #0xc11f
++;;
++;; wasm[0]::function[2]::tail_caller_large:
++;;       stp     x29, x30, [sp, #-0x10]!
++;;       mov     x29, sp
++;;       str     x28, [sp, #-0x10]!
++;;       mov     x28, sp
++;;       ldur    x16, [x0, #8]
++;;       ldur    x16, [x16, #0x18]
++;;       mov     x17, #0
++;;       movk    x17, #0x40
++;;       add     x16, x16, x17
++;;       cmp     sp, x16
++;;       b.lo    #0x1e0
++;;  16c: mov     x9, x0
++;;       sub     x28, x28, #0x40
++;;       mov     sp, x28
++;;       stur    x0, [x28, #0x38]
++;;       stur    x1, [x28, #0x30]
++;;       stur    x2, [x28, #0x28]
++;;       stur    x3, [x28, #0x20]
++;;       stur    x4, [x28, #0x18]
++;;       stur    x5, [x28, #0x10]
++;;       stur    x6, [x28, #8]
++;;       stur    x7, [x28]
++;;       mov     x0, x9
++;;       mov     x1, x9
++;;       mov     x2, #0x2a
++;;       ldur    x28, [x29, #-0x10]
++;;       ldur    x30, [x29, #8]
++;;       mov     x16, #0x1060
++;;       add     x16, x16, x29, uxtx
++;;       ldur    x29, [x29]
++;;       mov     sp, x16
++;;       b       #0
++;;  1c0: add     x28, x28, #0x40
++;;       mov     sp, x28
++;;       mov     sp, x28
++;;       ldr     x28, [sp], #0x10
++;;       ldp     x29, x30, [sp], #0x10
++;;       mov     x16, #0x1050
++;;       add     sp, sp, x16
++;;       ret
++;;  1e0: udf     #0xc11f
+diff --git a/tests/misc_testsuite/tail-call/argument-area-resize.wast b/tests/misc_testsuite/tail-call/argument-area-resize.wast
+new file mode 100644
+index 0000000..516c86c
+--- /dev/null
++++ b/tests/misc_testsuite/tail-call/argument-area-resize.wast
+@@ -0,0 +1,171 @@
++;;! tail_call = true
++;;! reference_types = true
++
++;; Direct tail calls grow and shrink the incoming stack-argument area.
++(module
++  (func $small (param i32 i32 i32 i32 i32) (result i32)
++    local.get 0
++    i32.eqz
++    if (result i32)
++      local.get 1
++    else
++      local.get 0
++      i32.const 1
++      i32.sub
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++      i32.const 5
++      i32.const 6
++      i32.const 7
++      i32.const 8
++      return_call $large
++    end)
++
++  (func $large (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
++    local.get 0
++    i32.eqz
++    if (result i32)
++      local.get 1
++    else
++      local.get 0
++      i32.const 1
++      i32.sub
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++      return_call $small
++    end)
++
++  (func (export "run") (param i32) (result i32)
++    local.get 0
++    i32.const 42
++    i32.const 2
++    i32.const 3
++    i32.const 4
++    call $small))
++
++(assert_return (invoke "run" (i32.const 100000)) (i32.const 42))
++
++;; The same resizing through indirect tail calls.
++(module
++  (type $small-ty (func (param i32 i32 i32 i32 i32) (result i32)))
++  (type $large-ty
++    (func (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
++
++  (table funcref (elem $small $large))
++
++  (func $small (type $small-ty)
++    local.get 0
++    i32.eqz
++    if (result i32)
++      local.get 1
++    else
++      local.get 0
++      i32.const 1
++      i32.sub
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++      i32.const 5
++      i32.const 6
++      i32.const 7
++      i32.const 8
++      i32.const 1
++      return_call_indirect (type $large-ty)
++    end)
++
++  (func $large (type $large-ty)
++    local.get 0
++    i32.eqz
++    if (result i32)
++      local.get 1
++    else
++      local.get 0
++      i32.const 1
++      i32.sub
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++      i32.const 0
++      return_call_indirect (type $small-ty)
++    end)
++
++  (func (export "run") (param i32) (result i32)
++    local.get 0
++    i32.const 42
++    i32.const 2
++    i32.const 3
++    i32.const 4
++    call $small))
++
++(assert_return (invoke "run" (i32.const 100000)) (i32.const 42))
++
++;; Forward mixed register and stack results through direct and indirect tails.
++(module
++  (type $small-ty
++    (func (param i32 i32 i64 i32 i64) (result i32 i64 i32 i64)))
++  (type $large-ty
++    (func
++      (param i32 i32 i64 i32 i64 i32 i32 i32 i32)
++      (result i32 i64 i32 i64)))
++
++  (table funcref (elem $small $large))
++
++  (func $small (type $small-ty)
++    local.get 0
++    i32.eqz
++    if (result i32 i64 i32 i64)
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++    else
++      local.get 0
++      i32.const 1
++      i32.sub
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++      i32.const 5
++      i32.const 6
++      i32.const 7
++      i32.const 8
++      i32.const 1
++      return_call_indirect (type $large-ty)
++    end)
++
++  (func $large (type $large-ty)
++    local.get 0
++    i32.eqz
++    if (result i32 i64 i32 i64)
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++    else
++      local.get 0
++      i32.const 1
++      i32.sub
++      local.get 1
++      local.get 2
++      local.get 3
++      local.get 4
++      return_call $small
++    end)
++
++  (func (export "run") (param i32) (result i32 i64 i32 i64)
++    local.get 0
++    i32.const 42
++    i64.const 43
++    i32.const 44
++    i64.const 45
++    return_call $small))
++
++(assert_return (invoke "run" (i32.const 100000))
++  (i32.const 42) (i64.const 43) (i32.const 44) (i64.const 45))
+diff --git a/tests/misc_testsuite/tail-call/bounded-recursion.wast b/tests/misc_testsuite/tail-call/bounded-recursion.wast
+new file mode 100644
+index 0000000..c440332
+--- /dev/null
++++ b/tests/misc_testsuite/tail-call/bounded-recursion.wast
+@@ -0,0 +1,29 @@
++;;! tail_call = true
++
++(module
++  (func $ordinary (export "ordinary") (param $count i64) (result i64)
++    local.get $count
++    i64.eqz
++    if (result i64)
++      i64.const 42
++    else
++      local.get $count
++      i64.const 1
++      i64.sub
++      call $ordinary
++    end)
++
++  (func $tail (export "tail") (param $count i64) (result i64)
++    local.get $count
++    i64.eqz
++    if (result i64)
++      i64.const 42
++    else
++      local.get $count
++      i64.const 1
++      i64.sub
++      return_call $tail
++    end))
++
++(assert_exhaustion (invoke "ordinary" (i64.const 1000000)) "call stack exhausted")
++(assert_return (invoke "tail" (i64.const 1000000)) (i64.const 42))
+diff --git a/tests/misc_testsuite/tail-call/imports.wast b/tests/misc_testsuite/tail-call/imports.wast
+new file mode 100644
+index 0000000..7b12086
+--- /dev/null
++++ b/tests/misc_testsuite/tail-call/imports.wast
+@@ -0,0 +1,18 @@
++;;! tail_call = true
++
++(module
++  (func (export "callee") (param i32 i32 i32 i32 i32) (result i32)
++    local.get 0))
++(register "m")
++
++(module
++  (import "m" "callee" (func $callee (param i32 i32 i32 i32 i32) (result i32)))
++  (func (export "run") (param i32) (result i32)
++    local.get 0
++    i32.const 2
++    i32.const 3
++    i32.const 4
++    i32.const 5
++    return_call $callee))
++
++(assert_return (invoke "run" (i32.const 42)) (i32.const 42))
+diff --git a/tests/misc_testsuite/tail-call/indirect-traps.wast b/tests/misc_testsuite/tail-call/indirect-traps.wast
+new file mode 100644
+index 0000000..28ccb5a
+--- /dev/null
++++ b/tests/misc_testsuite/tail-call/indirect-traps.wast
+@@ -0,0 +1,20 @@
++;;! tail_call = true
++;;! reference_types = true
++
++(module
++  (type $expected (func (result i32)))
++  (type $wrong (func (result i64)))
++
++  (func $good (type $expected) i32.const 7)
++  (func $bad (type $wrong) i64.const 8)
++
++  (table 3 funcref)
++  (elem (i32.const 0) $good $bad)
++
++  (func (export "run") (param i32) (result i32)
++    local.get 0
++    return_call_indirect (type $expected)))
++
++(assert_return (invoke "run" (i32.const 0)) (i32.const 7))
++(assert_trap (invoke "run" (i32.const 1)) "indirect call type mismatch")
++(assert_trap (invoke "run" (i32.const 2)) "uninitialized element")
+diff --git a/tests/misc_testsuite/tail-call/reachable-joins.wast b/tests/misc_testsuite/tail-call/reachable-joins.wast
+new file mode 100644
+index 0000000..d2afbef
+--- /dev/null
++++ b/tests/misc_testsuite/tail-call/reachable-joins.wast
+@@ -0,0 +1,150 @@
++;;! tail_call = true
++;;! reference_types = true
++
++(module
++  (func (export "leaf") (result i32) i32.const 42))
++(register "provider")
++
++;; Each taken branch exits, but compilation continues at the join. There are
++;; enough branches to exhaust the registers if temporary callee registers leak.
++(module
++  (type $t (func (result i32)))
++  (import "provider" "leaf" (func $leaf (type $t)))
++  (table funcref (elem $leaf))
++  (func (export "direct") (param i32) (result i32)
++    local.get 0 i32.const 0 i32.eq if return_call $leaf end
++    local.get 0 i32.const 1 i32.eq if return_call $leaf end
++    local.get 0 i32.const 2 i32.eq if return_call $leaf end
++    local.get 0 i32.const 3 i32.eq if return_call $leaf end
++    local.get 0 i32.const 4 i32.eq if return_call $leaf end
++    local.get 0 i32.const 5 i32.eq if return_call $leaf end
++    local.get 0 i32.const 6 i32.eq if return_call $leaf end
++    local.get 0 i32.const 7 i32.eq if return_call $leaf end
++    local.get 0 i32.const 8 i32.eq if return_call $leaf end
++    local.get 0 i32.const 9 i32.eq if return_call $leaf end
++    local.get 0 i32.const 10 i32.eq if return_call $leaf end
++    local.get 0 i32.const 11 i32.eq if return_call $leaf end
++    local.get 0 i32.const 12 i32.eq if return_call $leaf end
++    local.get 0 i32.const 13 i32.eq if return_call $leaf end
++    local.get 0 i32.const 14 i32.eq if return_call $leaf end
++    local.get 0 i32.const 15 i32.eq if return_call $leaf end
++    local.get 0 i32.const 16 i32.eq if return_call $leaf end
++    local.get 0 i32.const 17 i32.eq if return_call $leaf end
++    local.get 0 i32.const 18 i32.eq if return_call $leaf end
++    local.get 0 i32.const 19 i32.eq if return_call $leaf end
++    local.get 0 i32.const 20 i32.eq if return_call $leaf end
++    local.get 0 i32.const 21 i32.eq if return_call $leaf end
++    local.get 0 i32.const 22 i32.eq if return_call $leaf end
++    local.get 0 i32.const 23 i32.eq if return_call $leaf end
++    local.get 0 i32.const 24 i32.eq if return_call $leaf end
++    local.get 0 i32.const 25 i32.eq if return_call $leaf end
++    local.get 0 i32.const 26 i32.eq if return_call $leaf end
++    local.get 0 i32.const 27 i32.eq if return_call $leaf end
++    local.get 0 i32.const 28 i32.eq if return_call $leaf end
++    local.get 0 i32.const 29 i32.eq if return_call $leaf end
++    local.get 0 i32.const 30 i32.eq if return_call $leaf end
++    local.get 0 i32.const 31 i32.eq if return_call $leaf end
++    i32.const -1)
++  (func (export "indirect") (param i32) (result i32)
++    local.get 0 i32.const 0 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 1 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 2 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 3 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 4 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 5 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 6 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 7 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 8 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 9 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 10 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 11 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 12 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 13 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 14 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 15 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 16 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 17 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 18 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 19 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 20 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 21 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 22 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 23 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 24 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 25 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 26 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 27 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 28 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 29 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 30 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    local.get 0 i32.const 31 i32.eq if i32.const 0 return_call_indirect (type $t) end
++    i32.const -1)
++)
++
++(assert_return (invoke "direct" (i32.const 0)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 1)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 2)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 3)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 4)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 5)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 6)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 7)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 8)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 9)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 10)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 11)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 12)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 13)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 14)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 15)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 16)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 17)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 18)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 19)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 20)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 21)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 22)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 23)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 24)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 25)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 26)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 27)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 28)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 29)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 30)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 31)) (i32.const 42))
++(assert_return (invoke "direct" (i32.const 32)) (i32.const -1))
++
++(assert_return (invoke "indirect" (i32.const 0)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 1)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 2)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 3)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 4)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 5)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 6)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 7)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 8)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 9)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 10)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 11)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 12)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 13)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 14)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 15)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 16)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 17)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 18)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 19)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 20)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 21)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 22)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 23)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 24)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 25)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 26)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 27)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 28)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 29)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 30)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 31)) (i32.const 42))
++(assert_return (invoke "indirect" (i32.const 32)) (i32.const -1))
+diff --git a/tests/misc_testsuite/tail-call/returns.wast b/tests/misc_testsuite/tail-call/returns.wast
+new file mode 100644
+index 0000000..1b9ec12
+--- /dev/null
++++ b/tests/misc_testsuite/tail-call/returns.wast
+@@ -0,0 +1,50 @@
++;; Ordinary returns with no stack arguments and with adjacent local-frame sizes.
++;; On x86-64 the last two functions straddle Winch's compact epilogue boundary.
++
++(module
++  (func (export "no_stack_args") (result i64)
++    i64.const 42)
++  (func (export "compact") (param i64 i64 i64 i64 i64 i64 i64 i64) (result i64)
++    (local i64 i64 i64 i64)
++    local.get 0 local.get 7 i64.add)
++  (func (export "fallback") (param i64 i64 i64 i64 i64 i64 i64 i64) (result i64)
++    (local i64 i64 i64 i64 i64)
++    local.get 0 local.get 7 i64.add))
++
++(assert_return (invoke "no_stack_args") (i64.const 42))
++
++(assert_return
++  (invoke "compact" (i64.const -17) (i64.const 2) (i64.const 3) (i64.const 4)
++    (i64.const 5) (i64.const 6) (i64.const 7) (i64.const -9))
++  (i64.const -26))
++(assert_return (invoke "no_stack_args") (i64.const 42))
++
++(assert_return
++  (invoke "compact" (i64.const 0) (i64.const 2) (i64.const 3) (i64.const 4)
++    (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 8))
++  (i64.const 8))
++(assert_return (invoke "no_stack_args") (i64.const 42))
++
++(assert_return
++  (invoke "compact" (i64.const 42) (i64.const 2) (i64.const 3) (i64.const 4)
++    (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 50))
++  (i64.const 92))
++(assert_return (invoke "no_stack_args") (i64.const 42))
++
++(assert_return
++  (invoke "fallback" (i64.const -17) (i64.const 2) (i64.const 3) (i64.const 4)
++    (i64.const 5) (i64.const 6) (i64.const 7) (i64.const -9))
++  (i64.const -26))
++(assert_return (invoke "no_stack_args") (i64.const 42))
++
++(assert_return
++  (invoke "fallback" (i64.const 0) (i64.const 2) (i64.const 3) (i64.const 4)
++    (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 8))
++  (i64.const 8))
++(assert_return (invoke "no_stack_args") (i64.const 42))
++
++(assert_return
++  (invoke "fallback" (i64.const 42) (i64.const 2) (i64.const 3) (i64.const 4)
++    (i64.const 5) (i64.const 6) (i64.const 7) (i64.const 50))
++  (i64.const 92))
++(assert_return (invoke "no_stack_args") (i64.const 42))
+diff --git a/winch/codegen/src/codegen/call.rs b/winch/codegen/src/codegen/call.rs
+index 0f54c92..bfaf022 100644
+--- a/winch/codegen/src/codegen/call.rs
++++ b/winch/codegen/src/codegen/call.rs
+@@ -60,7 +60,7 @@
+ 
+ use crate::{
+     FuncEnv, Result,
+-    abi::{ABIOperand, ABISig, RetArea, vmctx},
++    abi::{self, ABI, ABIOperand, ABISig, RetArea, vmctx},
+     codegen::{BuiltinFunction, BuiltinType, Callee, CodeGenContext, CodeGenError, Emission},
+     ensure,
+     masm::{
+@@ -72,6 +72,46 @@ use crate::{
+ };
+ use wasmtime_environ::{DefinedFuncIndex, FuncIndex, PtrSize, VMOffsets};
+ 
++#[derive(Copy, Clone, Debug, Eq, PartialEq)]
++pub(crate) enum TailCallFrameKind {
++    SameSize,
++    EmptyCallee,
++    Resize,
++}
++
++#[derive(Copy, Clone, Debug)]
++pub(crate) struct TailCallPlan {
++    pub(crate) callee_args_size: u32,
++    pub(crate) args_delta: i64,
++    pub(crate) callee_args_from_fp: i64,
++    pub(crate) frame_kind: TailCallFrameKind,
++}
++
++impl TailCallPlan {
++    pub(crate) fn new<A: abi::ABI>(caller_args_size: u32, callee_args_size: u32) -> Self {
++        let alignment = u32::from(A::call_stack_align());
++        let caller_args_size = abi::align_to(caller_args_size, alignment);
++        let callee_args_size = abi::align_to(callee_args_size, alignment);
++        let args_delta = i64::from(caller_args_size) - i64::from(callee_args_size);
++        let callee_args_from_fp = i64::from(A::arg_base_offset()) + args_delta;
++
++        let frame_kind = if caller_args_size == callee_args_size {
++            TailCallFrameKind::SameSize
++        } else if callee_args_size == 0 {
++            TailCallFrameKind::EmptyCallee
++        } else {
++            TailCallFrameKind::Resize
++        };
++
++        Self {
++            callee_args_size,
++            args_delta,
++            callee_args_from_fp,
++            frame_kind,
++        }
++    }
++}
++
+ /// All the information needed to emit a function call.
+ #[derive(Copy, Clone)]
+ pub(crate) struct FnCall {}
+@@ -112,6 +152,85 @@ impl FnCall {
+         )
+     }
+ 
++    /// Emit a tail call which replaces the current frame.
++    ///
++    /// Stack arguments are first staged below the current frame, then the macro
++    /// assembler slides the caller's return address and argument block into the
++    /// callee's incoming layout before jumping. The final callee pops its own
++    /// incoming argument area when returning from the tail-call chain.
++    pub fn emit_return<M: MacroAssembler>(
++        env: &mut FuncEnv<M::Ptr>,
++        masm: &mut M,
++        context: &mut CodeGenContext<Emission>,
++        caller_stack_args_size: u32,
++        callee: Callee,
++    ) -> Result<()> {
++        let (kind, callee_context) = Self::lower(env, context.vmoffsets, &callee, context, masm)?;
++        let sig = env.callee_sig::<M::ABI>(&callee)?;
++        let ret_area = if sig.has_stack_results() {
++            let slot = context
++                .frame
++                .results_base_slot
++                .ok_or_else(CodeGenError::results_area_expected)?;
++            Some(RetArea::slot(slot))
++        } else {
++            None
++        };
++
++        context.spill(masm)?;
++
++        let plan = TailCallPlan::new::<M::ABI>(caller_stack_args_size, sig.params_stack_size());
++
++        // Stage the callee arguments first.
++        masm.reserve_stack(plan.callee_args_size)?;
++        Self::assign(sig, &callee_context, ret_area.as_ref(), context, masm)?;
++
++        match plan.frame_kind {
++            TailCallFrameKind::SameSize => {
++                Self::move_tail_call_args(masm, plan, 0)?;
++                masm.finish_tail_call_same_size()?;
++            }
++            TailCallFrameKind::EmptyCallee => {
++                masm.finish_tail_call_empty(plan)?;
++            }
++            TailCallFrameKind::Resize => {
++                masm.with_tail_call_resize(plan, |masm, staged_args_offset| {
++                    Self::move_tail_call_args(masm, plan, staged_args_offset)
++                })?;
++            }
++        }
++
++        masm.reset_stack_pointer(SPOffset::from_u32(0))?;
++        masm.tail_jump(kind);
++        // There is no returning-call cleanup, but compilation can continue at
++        // another reachable branch. Release the lowering temporaries there too.
++        Self::free_callee_registers(&callee_context, &kind, context);
++        Ok(())
++    }
++
++    /// Move staged stack arguments into the tail callee's incoming argument
++    /// area. The destination is above the source, so copy from high addresses
++    /// to low addresses to permit overlap.
++    fn move_tail_call_args<M: MacroAssembler>(
++        masm: &mut M,
++        plan: TailCallPlan,
++        staged_args_offset: u32,
++    ) -> Result<()> {
++        let word_bytes = u32::from(<M::ABI as abi::ABI>::word_bytes());
++
++        masm.with_scratch::<IntScratch, _>(|masm, scratch| {
++            let mut offset = plan.callee_args_size;
++            while offset > 0 {
++                offset -= word_bytes;
++                let src = masm.address_at_sp(SPOffset::from_u32(staged_args_offset + offset))?;
++                let dst = masm.address_at_fp(plan.callee_args_from_fp + i64::from(offset))?;
++                masm.load_ptr(src, scratch.writable())?;
++                masm.store_ptr(scratch.inner(), dst)?;
++            }
++            wasmtime_environ::error::Ok(())
++        })
++    }
++
+     /// Calculates the return area for the callee, if any.
+     fn make_ret_area<M: MacroAssembler>(
+         callee_sig: &ABISig,
+@@ -341,38 +460,51 @@ impl FnCall {
+ 
+         if sig.has_stack_results() {
+             let operand = sig.params.unwrap_results_area_operand();
+-            let base = ret_area.unwrap().unwrap_sp();
+-            let addr = masm.address_from_sp(base)?;
+-
+-            match operand {
+-                &ABIOperand::Reg { ty, reg, .. } => {
+-                    masm.compute_addr(addr, writable!(reg), ty.try_into()?)?;
++            match ret_area.unwrap() {
++                RetArea::SP(base) => {
++                    let addr = masm.address_from_sp(*base)?;
++                    match operand {
++                        &ABIOperand::Reg { ty, reg, .. } => {
++                            masm.compute_addr(addr, writable!(reg), ty.try_into()?)?;
++                        }
++                        &ABIOperand::Stack { ty, offset, .. } => {
++                            let slot = masm.address_at_sp(SPOffset::from_u32(offset))?;
++                            // Don't rely on `ABI::scratch_for` as we always use
++                            // an int register as the return pointer.
++                            masm.with_scratch::<IntScratch, _>(|masm, scratch| {
++                                masm.compute_addr(addr, scratch.writable(), ty.try_into()?)?;
++                                masm.store(scratch.inner().into(), slot, ty.try_into()?)
++                            })?;
++                        }
++                    }
+                 }
+-                &ABIOperand::Stack { ty, offset, .. } => {
+-                    let slot = masm.address_at_sp(SPOffset::from_u32(offset))?;
+-                    // Don't rely on `ABI::scratch_for` as we always use
+-                    // an int register as the return pointer.
+-                    masm.with_scratch::<IntScratch, _>(|masm, scratch| {
+-                        masm.compute_addr(addr, scratch.writable(), ty.try_into()?)?;
+-                        masm.store(scratch.inner().into(), slot, ty.try_into()?)
+-                    })?;
++                RetArea::Slot(source) => {
++                    let source = masm.local_address(source)?;
++                    match operand {
++                        ABIOperand::Reg { reg, .. } => {
++                            masm.load_ptr(source, writable!(*reg))?;
++                        }
++                        ABIOperand::Stack { offset, .. } => {
++                            let destination = masm.address_at_sp(SPOffset::from_u32(*offset))?;
++                            masm.with_scratch::<IntScratch, _>(|masm, scratch| {
++                                masm.load_ptr(source, scratch.writable())?;
++                                masm.store_ptr(scratch.inner(), destination)
++                            })?;
++                        }
++                    }
+                 }
++                RetArea::Uninit => crate::bail!(CodeGenError::results_area_expected()),
+             }
+         }
+         Ok(())
+     }
+ 
+-    /// Cleanup stack space, handle multiple results, and free registers after
+-    /// emitting the call.
+-    fn cleanup<M: MacroAssembler>(
+-        sig: &ABISig,
++    /// Release the temporary registers used to lower an ordinary or tail call.
++    fn free_callee_registers(
+         callee_context: &ContextArgs,
+         callee_kind: &CalleeKind,
+-        reserved_space: u32,
+-        ret_area: Option<RetArea>,
+-        masm: &mut M,
+         context: &mut CodeGenContext<Emission>,
+-    ) -> Result<()> {
++    ) {
+         // Free any registers holding any function references.
+         match callee_kind {
+             CalleeKind::Indirect(r) => context.free_reg(*r),
+@@ -386,9 +518,39 @@ impl FnCall {
+                 _ => {}
+             }
+         }
+-        // Deallocate the reserved space for stack arguments and for alignment,
+-        // which was allocated last.
+-        masm.free_stack(reserved_space)?;
++    }
++
++    /// Cleanup stack space, handle multiple results, and free registers after
++    /// emitting the call.
++    fn cleanup<M: MacroAssembler>(
++        sig: &ABISig,
++        callee_context: &ContextArgs,
++        callee_kind: &CalleeKind,
++        reserved_space: u32,
++        ret_area: Option<RetArea>,
++        masm: &mut M,
++        context: &mut CodeGenContext<Emission>,
++    ) -> Result<()> {
++        Self::free_callee_registers(callee_context, callee_kind, context);
++
++        // Default-ABI callees pop their aligned stack-argument area. Update the
++        // abstract stack depth for that pop and deallocate only the remaining
++        // call-alignment space. Other calling conventions remain caller-pop.
++        let callee_pop_size = if sig.call_conv.is_default() {
++            abi::align_to(
++                sig.params_stack_size(),
++                u32::from(M::ABI::call_stack_align()),
++            )
++        } else {
++            0
++        };
++        // Without stack results, reclaim alignment space and consumed argument
++        // spills together. Stack results need the intermediate SP for the
++        // result-area move below, so retain their existing cleanup order.
++        let combine_cleanup = ret_area.is_none();
++        if !combine_cleanup {
++            masm.restore_stack_after_call(reserved_space, callee_pop_size)?;
++        }
+ 
+         ensure!(
+             sig.params.len_without_retptr() >= callee_context.len(),
+@@ -430,7 +592,16 @@ impl FnCall {
+         };
+ 
+         // Free the bytes consumed by the call.
+-        masm.free_stack(stack_consumed)?;
++        if combine_cleanup {
++            masm.restore_stack_after_call(
++                reserved_space
++                    .checked_add(stack_consumed)
++                    .ok_or_else(CodeGenError::invalid_sp_offset)?,
++                callee_pop_size,
++            )?;
++        } else {
++            masm.free_stack(stack_consumed)?;
++        }
+ 
+         let mut calculated_ret_area = None;
+ 
+diff --git a/winch/codegen/src/codegen/error.rs b/winch/codegen/src/codegen/error.rs
+index 91870e7..64565d5 100644
+--- a/winch/codegen/src/codegen/error.rs
++++ b/winch/codegen/src/codegen/error.rs
+@@ -85,6 +85,9 @@ pub(crate) enum InternalError {
+     /// Expected memory location to be addressed via the stack pointer.
+     #[error("Expected stack pointer addressing")]
+     SPAddressingExpected,
++    /// Expected a fully resolved results area.
++    #[error("Results area expected")]
++    ResultsAreaExpected,
+     /// Stack pointer offset is illegal.
+     #[error("Invalid stack pointer offset")]
+     InvalidSPOffset,
+@@ -131,6 +134,10 @@ impl CodeGenError {
+         Self::Internal(InternalError::SPAddressingExpected)
+     }
+ 
++    pub(crate) const fn results_area_expected() -> Self {
++        Self::Internal(InternalError::ResultsAreaExpected)
++    }
++
+     pub(crate) const fn invalid_sp_offset() -> Self {
+         Self::Internal(InternalError::InvalidSPOffset)
+     }
+diff --git a/winch/codegen/src/codegen/mod.rs b/winch/codegen/src/codegen/mod.rs
+index 5418df3..5d433a1 100644
+--- a/winch/codegen/src/codegen/mod.rs
++++ b/winch/codegen/src/codegen/mod.rs
+@@ -1,6 +1,6 @@
+ use crate::{
+     Result,
+-    abi::{ABIOperand, ABISig, RetArea, vmctx},
++    abi::{ABI, ABIOperand, ABISig, RetArea, vmctx},
+     bail,
+     codegen::BlockSig,
+     ensure, format_err,
+@@ -120,6 +120,9 @@ where
+ 
+     /// Local counter to track fuel consumption.
+     pub fuel_consumed: i64,
++
++    /// Value slots this function charges against the semantic stack limit
++    value_stack_slots: u32,
+     phase: PhantomData<P>,
+ }
+ 
+@@ -144,6 +147,7 @@ where
+             control_frames: Default::default(),
+             // Empty functions should consume at least 1 fuel unit.
+             fuel_consumed: 1,
++            value_stack_slots: 0,
+             phase: PhantomData,
+         }
+     }
+@@ -204,6 +208,7 @@ where
+             source_location: self.source_location,
+             control_frames: self.control_frames,
+             fuel_consumed: self.fuel_consumed,
++            value_stack_slots: self.value_stack_slots,
+             phase: PhantomData,
+         })
+     }
+@@ -251,32 +256,33 @@ where
+     ) -> Result<()> {
+         // Single-pass emission needs the slot count before the body, so it
+         // comes from a separate validating pre-pass.
+-        let value_stack_slots = wasmtime_environ::function_value_stack_slots(
++        self.value_stack_slots = wasmtime_environ::function_value_stack_slots(
+             &self.env.translation.module,
+             validator.clone(),
+             body.clone(),
+             self.sig.results.len(),
+             self.tunables.floats_enabled,
+         )?;
+-        self.emit_body(body, validator, value_stack_slots)
+-            .and_then(|_| self.emit_end(value_stack_slots))?;
++        self.emit_body(body, validator)
++            .and_then(|_| self.emit_end())?;
+ 
+         Ok(())
+     }
+ 
+     /// Charges this call against the semantic stack limits, trapping with
+     /// `STACK_OVERFLOW` when either is exhausted.
+-    fn emit_semantic_stack_entry(&mut self, value_stack_slots: u32) -> Result<()> {
+-        self.emit_semantic_stack_update(value_stack_slots, true)
++    fn emit_semantic_stack_entry(&mut self) -> Result<()> {
++        self.emit_semantic_stack_update(true)
+     }
+ 
+     /// Gives back what [`Self::emit_semantic_stack_entry`] charged; every
+-    /// normal return passes through here.
+-    fn emit_semantic_stack_exit(&mut self, value_stack_slots: u32) -> Result<()> {
+-        self.emit_semantic_stack_update(value_stack_slots, false)
++    /// normal return and every tail call passes through here.
++    pub fn emit_semantic_stack_exit(&mut self) -> Result<()> {
++        self.emit_semantic_stack_update(false)
+     }
+ 
+-    fn emit_semantic_stack_update(&mut self, value_stack_slots: u32, entry: bool) -> Result<()> {
++    fn emit_semantic_stack_update(&mut self, entry: bool) -> Result<()> {
++        let value_stack_slots = self.value_stack_slots;
+         let ptr = &self.env.vmoffsets.ptr;
+         let store_context_offset = u32::from(ptr.vmcontext_store_context());
+         let limits = [
+@@ -395,9 +401,8 @@ where
+         &mut self,
+         body: BinaryReader<'a>,
+         validator: &mut FuncValidator<ValidatorResources>,
+-        value_stack_slots: u32,
+     ) -> Result<()> {
+-        self.emit_semantic_stack_entry(value_stack_slots)?;
++        self.emit_semantic_stack_entry()?;
+ 
+         self.maybe_emit_fuel_check()?;
+ 
+@@ -608,14 +613,14 @@ where
+     }
+ 
+     /// Emit the usual function end instruction sequence.
+-    fn emit_end(&mut self, value_stack_slots: u32) -> Result<()> {
++    fn emit_end(&mut self) -> Result<()> {
+         // The implicit body block is treated a normal block (it pushes results
+         // to the stack); so when reaching the end, we pop them taking as
+         // reference the current function's signature.
+         let base = SPOffset::from_u32(self.context.frame.locals_size);
+         self.masm.start_source_loc(Default::default())?;
+         if self.context.reachable {
+-            self.emit_semantic_stack_exit(value_stack_slots)?;
++            self.emit_semantic_stack_exit()?;
+             ControlStackFrame::pop_abi_results_impl(
+                 &mut self.sig.results,
+                 &mut self.context,
+@@ -633,8 +638,16 @@ where
+             self.context.stack.len() == 0,
+             CodeGenError::unexpected_value_in_value_stack()
+         );
+-        self.masm.free_stack(self.context.frame.locals_size)?;
+-        self.masm.epilogue()?;
++        let stack_args_size = if self.sig.call_conv.is_default() {
++            crate::abi::align_to(
++                self.sig.params_stack_size(),
++                u32::from(M::ABI::call_stack_align()),
++            )
++        } else {
++            0
++        };
++        self.masm
++            .epilogue(self.context.frame.locals_size, stack_args_size)?;
+         self.masm.end_source_loc()?;
+         Ok(())
+     }
+diff --git a/winch/codegen/src/isa/aarch64/asm.rs b/winch/codegen/src/isa/aarch64/asm.rs
+index 54350c5..2debe6c 100644
+--- a/winch/codegen/src/isa/aarch64/asm.rs
++++ b/winch/codegen/src/isa/aarch64/asm.rs
+@@ -27,7 +27,7 @@ use cranelift_codegen::{
+         FPULeftShiftImm, FPUOp1, FPUOp2,
+         FPUOpRI::{self, UShr32, UShr64},
+         FPUOpRIMod, FPURightShiftImm, FpuRoundMode, Imm12, ImmLogic, ImmShift, Inst, IntToFpuOp,
+-        PairAMode, ScalarSize, VecALUOp, VecLanesOp, VecMisc2, VectorSize,
++        PairAMode, ReturnCallInfo, ScalarSize, VecALUOp, VecLanesOp, VecMisc2, VectorSize,
+         emit::{EmitInfo, EmitState},
+     },
+     settings,
+@@ -1492,6 +1492,36 @@ impl Assembler {
+         })
+     }
+ 
++    /// Emit a direct tail jump to a named target.
++    pub fn tail_jump_with_name(&mut self, name: UserExternalNameRef) {
++        // Winch has already replaced the frame, so the generic Cranelift
++        // return-call sequence must see a zero-sized default frame here.
++        self.emit(Inst::ReturnCall {
++            info: Box::new(ReturnCallInfo {
++                dest: ExternalName::user(name),
++                uses: Default::default(),
++                new_stack_arg_size: 0,
++                key: None,
++                sign_return_address_all: false,
++            }),
++        })
++    }
++
++    /// Emit an indirect tail jump to the address in `callee`.
++    pub fn tail_jump_with_reg(&mut self, callee: Reg) {
++        // Winch has already replaced the frame, so the generic Cranelift
++        // return-call sequence must see a zero-sized default frame here.
++        self.emit(Inst::ReturnCallInd {
++            info: Box::new(ReturnCallInfo {
++                dest: callee.into(),
++                uses: Default::default(),
++                new_stack_arg_size: 0,
++                key: None,
++                sign_return_address_all: false,
++            }),
++        })
++    }
++
+     /// Load the min value for an integer of size out_size, as a floating-point
+     /// of size `in-size`, into register `rd`.
+     fn min_fp_value(
+diff --git a/winch/codegen/src/isa/aarch64/masm.rs b/winch/codegen/src/isa/aarch64/masm.rs
+index 9ac7842..98acba9 100644
+--- a/winch/codegen/src/isa/aarch64/masm.rs
++++ b/winch/codegen/src/isa/aarch64/masm.rs
+@@ -9,7 +9,9 @@ use crate::{
+     Result,
+     abi::{self, align_to, calculate_frame_adjustment, local::LocalSlot, vmctx},
+     bail,
+-    codegen::{CodeGenContext, CodeGenError, Emission, FuncEnv, ptr_type_from_ptr_size},
++    codegen::{
++        CodeGenContext, CodeGenError, Emission, FuncEnv, TailCallPlan, ptr_type_from_ptr_size,
++    },
+     format_err,
+     isa::{
+         CallingConvention,
+@@ -138,6 +140,46 @@ impl MacroAssembler {
+ 
+         Ok(res)
+     }
++
++    /// Calculate the tail callee's entry SP, restore the old frame, and then
++    /// update SP. All old-frame reads must precede the SP update so signal
++    /// handlers cannot overwrite the frame before it is restored.
++    fn finish_tail_call_frame(
++        &mut self,
++        callee_args_from_fp: i64,
++        restore_frame: impl FnOnce(&mut Self) -> Result<()>,
++    ) -> Result<()> {
++        self.with_scratch::<IntScratch, _>(|masm, work| {
++            // Calculate the entry SP while the current FP is available.
++            let magnitude = callee_args_from_fp.unsigned_abs();
++            if let Some(imm) = Imm12::maybe_from_u64(magnitude) {
++                if callee_args_from_fp >= 0 {
++                    masm.asm
++                        .add_ir(imm, regs::fp(), work.writable(), OperandSize::S64);
++                } else {
++                    masm.asm
++                        .sub_ir(imm, regs::fp(), work.writable(), OperandSize::S64);
++                }
++            } else {
++                masm.asm
++                    .mov_ir(work.writable(), I::I64(magnitude), OperandSize::S64);
++                if callee_args_from_fp >= 0 {
++                    masm.asm
++                        .add_rrr(regs::fp(), work.inner(), work.writable(), OperandSize::S64);
++                } else {
++                    masm.asm
++                        .sub_rrr(work.inner(), regs::fp(), work.writable(), OperandSize::S64);
++                }
++            }
++
++            restore_frame(masm)?;
++
++            let zero = Imm12::maybe_from_u64(0).unwrap();
++            masm.asm
++                .add_ir(zero, work.inner(), writable!(regs::sp()), OperandSize::S64);
++            Ok(())
++        })
++    }
+ }
+ 
+ impl Masm for MacroAssembler {
+@@ -217,7 +259,7 @@ impl Masm for MacroAssembler {
+         })
+     }
+ 
+-    fn frame_restore(&mut self) -> Result<()> {
++    fn frame_restore(&mut self, stack_args_size: u32) -> Result<()> {
+         debug_assert_eq!(self.sp_offset, 0);
+ 
+         // Sync the real stack pointer with the value of the shadow stack
+@@ -248,6 +290,15 @@ impl Masm for MacroAssembler {
+         let addr = Address::post_indexed_from_sp_for_pair(offset);
+ 
+         self.asm.ldp(fp, lr, addr.to_pair_addressing_mode());
++
++        if stack_args_size > 0 {
++            self.add_ir(
++                writable!(regs::sp()),
++                regs::sp(),
++                I::I64(stack_args_size.into()),
++                OperandSize::S64,
++            )?;
++        }
+         self.asm.ret();
+         Ok(())
+     }
+@@ -314,6 +365,21 @@ impl Masm for MacroAssembler {
+         Ok(())
+     }
+ 
++    fn restore_stack_after_call(&mut self, reserved_size: u32, callee_pop_size: u32) -> Result<()> {
++        let caller_pop_size = reserved_size
++            .checked_sub(callee_pop_size)
++            .ok_or_else(|| CodeGenError::invalid_sp_offset())?;
++        if callee_pop_size > 0 {
++            self.decrement_sp(callee_pop_size);
++            // The architectural SP reflects the callee's pop, while the
++            // callee-saved shadow SP does not. Synchronize them before freeing
++            // the caller-owned alignment space.
++            self.move_sp_to_shadow_sp();
++        }
++        self.free_stack(caller_pop_size)?;
++        Ok(())
++    }
++
+     fn reset_stack_pointer(&mut self, offset: SPOffset) -> Result<()> {
+         self.sp_offset = offset.as_u32();
+         Ok(())
+@@ -436,6 +502,95 @@ impl Masm for MacroAssembler {
+         Ok(total_stack)
+     }
+ 
++    fn finish_tail_call_same_size(&mut self) -> Result<()> {
++        self.load_ptr(
++            Address::offset(regs::fp(), -i64::from(SHADOW_STACK_POINTER_SLOT_SIZE)),
++            writable!(regs::shadow_sp()),
++        )?;
++
++        let zero = Imm12::maybe_from_u64(0).unwrap();
++        self.asm
++            .add_ir(zero, regs::fp(), writable!(regs::sp()), OperandSize::S64);
++        let offset = SImm7Scaled::maybe_from_i64(16, types::I64)
++            .expect("Frame pointer offset 16 is valid for pair addressing");
++        let addr = Address::post_indexed_from_sp_for_pair(offset);
++        self.asm
++            .ldp(regs::fp(), regs::lr(), addr.to_pair_addressing_mode());
++
++        Ok(())
++    }
++
++    fn finish_tail_call_empty(&mut self, plan: TailCallPlan) -> Result<()> {
++        let word_bytes = u32::from(<Self::ABI as ABI>::word_bytes());
++
++        // A zero-sized callee has no argument move that could overwrite frame
++        // state. Restore it directly and position SP at the end of the old
++        // incoming argument area.
++        self.load_ptr(
++            Address::offset(regs::fp(), -i64::from(SHADOW_STACK_POINTER_SLOT_SIZE)),
++            writable!(regs::shadow_sp()),
++        )?;
++        self.load_ptr(
++            Address::offset(regs::fp(), i64::from(word_bytes)),
++            writable!(regs::lr()),
++        )?;
++
++        assert!(plan.callee_args_from_fp >= 0);
++        self.finish_tail_call_frame(plan.callee_args_from_fp, |masm| {
++            masm.load_ptr(Address::offset(regs::fp(), 0), writable!(regs::fp()))
++        })
++    }
++
++    fn with_tail_call_resize(
++        &mut self,
++        plan: TailCallPlan,
++        move_args: impl FnOnce(&mut Self, u32) -> Result<()>,
++    ) -> Result<()> {
++        let word_bytes = u32::from(<Self::ABI as ABI>::word_bytes());
++
++        // Save FP and the caller's shadow SP below the staged arguments. Both
++        // integer scratch registers must be available during the argument move:
++        // one holds the value and the other materializes large address offsets.
++        let scratch_size = align_to(
++            2 * word_bytes,
++            u32::from(<Self::ABI as ABI>::call_stack_align()),
++        );
++        self.reserve_stack(scratch_size)?;
++
++        self.with_scratch::<IntScratch, _>(|masm, work| {
++            // The argument move can overwrite all three original frame slots.
++            masm.load_ptr(Address::offset(regs::fp(), 0), work.writable())?;
++            masm.store_ptr(work.inner(), Address::from_shadow_sp(0))?;
++            masm.load_ptr(
++                Address::offset(regs::fp(), -i64::from(SHADOW_STACK_POINTER_SLOT_SIZE)),
++                work.writable(),
++            )?;
++            masm.store_ptr(work.inner(), Address::from_shadow_sp(i64::from(word_bytes)))
++        })?;
++        self.load_ptr(
++            Address::offset(regs::fp(), i64::from(word_bytes)),
++            writable!(regs::lr()),
++        )?;
++
++        move_args(self, scratch_size)?;
++
++        self.finish_tail_call_frame(plan.callee_args_from_fp, |masm| {
++            // The tail callee will save FP, LR, and x28 into its replacement frame.
++            masm.load_ptr(Address::from_shadow_sp(0), writable!(regs::fp()))?;
++            masm.load_ptr(
++                Address::from_shadow_sp(i64::from(word_bytes)),
++                writable!(regs::shadow_sp()),
++            )
++        })
++    }
++
++    fn tail_jump(&mut self, callee: CalleeKind) {
++        match callee {
++            CalleeKind::Indirect(reg) => self.asm.tail_jump_with_reg(reg),
++            CalleeKind::Direct(name) => self.asm.tail_jump_with_name(name),
++        }
++    }
++
+     fn load(&mut self, src: Address, dst: WritableReg, size: OperandSize) -> Result<()> {
+         src.to_addressing_mode(self, size, |masm, mem| {
+             Ok(masm.asm.uload(mem, dst, size, TRUSTED_FLAGS))
+@@ -1169,6 +1324,10 @@ impl Masm for MacroAssembler {
+         Ok(Address::offset(reg, offset as i64))
+     }
+ 
++    fn address_at_fp(&self, offset: i64) -> Result<Self::Address> {
++        Ok(Address::offset(regs::fp(), offset))
++    }
++
+     fn cmp_with_set(
+         &mut self,
+         dst: WritableReg,
+diff --git a/winch/codegen/src/isa/mod.rs b/winch/codegen/src/isa/mod.rs
+index 3300069..173da6e 100644
+--- a/winch/codegen/src/isa/mod.rs
++++ b/winch/codegen/src/isa/mod.rs
+@@ -94,8 +94,9 @@ pub enum CallingConvention {
+     /// See [cranelift_codegen::isa::CallConv::AppleAarch64]
+     AppleAarch64,
+     /// The default calling convention for Winch. It largely follows SystemV
+-    /// for parameter and result handling. This calling convention is part of
+-    /// Winch's default ABI `crate::abi::ABI`.
++    /// for parameter and result handling, except that callees pop their stack
++    /// arguments. This calling convention is part of Winch's default ABI
++    /// `crate::abi::ABI`.
+     Default,
+ }
+ 
+diff --git a/winch/codegen/src/isa/x64/address.rs b/winch/codegen/src/isa/x64/address.rs
+index eae32e2..98056f6 100644
+--- a/winch/codegen/src/isa/x64/address.rs
++++ b/winch/codegen/src/isa/x64/address.rs
+@@ -25,6 +25,14 @@ impl Address {
+         Self::Offset { base, offset }
+     }
+ 
++    /// Create an address with a signed offset.
++    pub fn offset_i32(base: Reg, offset: i32) -> Self {
++        Self::Offset {
++            base,
++            offset: offset as u32,
++        }
++    }
++
+     /// Create an address for a constant.
+     pub fn constant(data: VCodeConstant) -> Self {
+         Self::Const(data)
+diff --git a/winch/codegen/src/isa/x64/asm.rs b/winch/codegen/src/isa/x64/asm.rs
+index 5f31eab..6325a54 100644
+--- a/winch/codegen/src/isa/x64/asm.rs
++++ b/winch/codegen/src/isa/x64/asm.rs
+@@ -12,6 +12,7 @@ use crate::{
+ use cranelift_codegen::{
+     CallInfo, Final, MachBuffer, MachBufferFinalized, MachInst, MachInstEmit, MachInstEmitState,
+     MachLabel, PatchRegion, Writable,
++    binemit::Reloc,
+     ir::{ExternalName, MemFlagsData, SourceLoc, TrapCode, Type, UserExternalNameRef, types},
+     isa::{
+         unwind::UnwindInst,
+@@ -378,9 +379,13 @@ impl Assembler {
+         self.emit(Inst::External { inst });
+     }
+ 
+-    /// Return instruction.
+-    pub fn ret(&mut self) {
+-        let inst = asm::inst::retq_zo::new().into();
++    /// Return and pop the given number of stack-argument bytes.
++    pub fn ret(&mut self, stack_args_size: u16) {
++        let inst = if stack_args_size == 0 {
++            asm::inst::retq_zo::new().into()
++        } else {
++            asm::inst::retq_i::new(stack_args_size).into()
++        };
+         self.emit(Inst::External { inst });
+     }
+ 
+@@ -1201,6 +1206,12 @@ impl Assembler {
+         self.emit(Inst::External { inst });
+     }
+ 
++    /// Add a sign-extended 8-bit immediate to a 64-bit register.
++    pub fn add_ir8(&mut self, imm: i8, dst: WritableReg) {
++        let inst = asm::inst::addq_mi_sxb::new(pair_gpr(dst), imm).into();
++        self.emit(Inst::External { inst });
++    }
++
+     /// Add register and register.
+     pub fn add_rr(&mut self, src: Reg, dst: WritableReg, size: OperandSize) {
+         let dst = pair_gpr(dst);
+@@ -1618,6 +1629,29 @@ impl Assembler {
+         });
+     }
+ 
++    /// Emit a tail jump to an unknown location through a register.
++    pub fn tail_jump_with_reg(&mut self, callee: Reg) {
++        let callee = Gpr::unwrap_new(callee.into());
++        let inst = asm::inst::jmpq_m::new(callee).into();
++        self.emit(Inst::External { inst });
++        self.buffer.add_call_site();
++    }
++
++    /// Emit a tail jump to a locally defined function through an index.
++    pub fn tail_jump_with_name(&mut self, name: UserExternalNameRef) {
++        let inst = asm::inst::jmp_d32::new(0).into();
++        self.emit(Inst::External { inst });
++
++        let offset = self.buffer.cur_offset();
++        self.buffer.add_reloc_at_offset(
++            offset - 4,
++            Reloc::X86CallPCRel4,
++            &ExternalName::user(name),
++            -4,
++        );
++        self.buffer.add_call_site();
++    }
++
+     /// Emits a conditional jump to the given label.
+     pub fn jmp_if(&mut self, cc: impl Into<CC>, taken: MachLabel) {
+         self.emit(Inst::WinchJmpIf {
+diff --git a/winch/codegen/src/isa/x64/masm.rs b/winch/codegen/src/isa/x64/masm.rs
+index 0044af0..94a6656 100644
+--- a/winch/codegen/src/isa/x64/masm.rs
++++ b/winch/codegen/src/isa/x64/masm.rs
+@@ -5,6 +5,7 @@ use super::{
+     asm::{Assembler, PatchableAddToReg, VcmpKind, VcvtKind, VroundMode},
+     regs::{self, rbp, rsp, scratch_fpr_bitset, scratch_gpr_bitset},
+ };
++use crate::codegen::TailCallPlan;
+ use crate::masm::{
+     DivKind, Extend, ExtendKind, ExtractLaneKind, FloatCmpKind, FloatScratch, Imm as I, IntCmpKind,
+     IntScratch, LaneSelector, LoadKind, MacroAssembler as Masm, MulWideKind, OperandSize, RegImm,
+@@ -217,6 +218,15 @@ impl Masm for MacroAssembler {
+         Ok(())
+     }
+ 
++    fn restore_stack_after_call(&mut self, reserved_size: u32, callee_pop_size: u32) -> Result<()> {
++        let caller_pop_size = reserved_size
++            .checked_sub(callee_pop_size)
++            .ok_or_else(|| CodeGenError::invalid_sp_offset())?;
++        self.decrement_sp(callee_pop_size);
++        self.free_stack(caller_pop_size)?;
++        Ok(())
++    }
++
+     fn reset_stack_pointer(&mut self, offset: SPOffset) -> Result<()> {
+         self.sp_offset = offset.as_u32();
+ 
+@@ -342,6 +352,103 @@ impl Masm for MacroAssembler {
+         Ok(total_stack)
+     }
+ 
++    fn finish_tail_call_same_size(&mut self) -> Result<()> {
++        self.asm.mov_rr(rbp(), writable!(rsp()), OperandSize::S64);
++        self.asm.pop_r(writable!(rbp()));
++        Ok(())
++    }
++
++    fn finish_tail_call_empty(&mut self, plan: TailCallPlan) -> Result<()> {
++        let word_bytes = u32::from(<Self::ABI as ABI>::word_bytes());
++        let return_address_offset = i32::try_from(i64::from(word_bytes) + plan.args_delta)?;
++
++        // A zero-sized callee has no arguments to copy, and moving the return
++        // address cannot overwrite the current frame pointer. Use one register
++        // to slide the return address and then restore the frame pointer.
++        self.with_scratch::<IntScratch, _>(|masm, scratch| {
++            masm.load_ptr(
++                Address::offset_i32(rbp(), i32::from(<Self::ABI as ABI>::word_bytes())),
++                scratch.writable(),
++            )?;
++            masm.store_ptr(
++                scratch.inner(),
++                Address::offset_i32(rbp(), return_address_offset),
++            )?;
++
++            masm.load_ptr(Address::offset(rbp(), 0), scratch.writable())?;
++            masm.asm.lea(
++                &Address::offset_i32(rbp(), return_address_offset),
++                writable!(rsp()),
++                OperandSize::S64,
++            );
++            masm.asm
++                .mov_rr(scratch.inner(), writable!(rbp()), OperandSize::S64);
++
++            wasmtime_environ::error::Ok(())
++        })
++    }
++
++    fn with_tail_call_resize(
++        &mut self,
++        plan: TailCallPlan,
++        move_args: impl FnOnce(&mut Self, u32) -> Result<()>,
++    ) -> Result<()> {
++        let word_bytes = u32::from(<Self::ABI as ABI>::word_bytes());
++        let return_address_offset = i32::try_from(i64::from(word_bytes) + plan.args_delta)?;
++
++        // Preserve the return address and caller frame pointer in two
++        // scratch slots below the staged arguments. The argument move
++        // can overwrite both of their original frame slots.
++        let scratch_size = align_to(
++            word_bytes * 2,
++            u32::from(<Self::ABI as ABI>::call_stack_align()),
++        );
++        self.reserve_stack(scratch_size)?;
++
++        // Save the frame state in memory so that the scratch register is
++        // available to the generic argument-moving callback.
++        self.with_scratch::<IntScratch, _>(|masm, scratch| {
++            masm.load_ptr(
++                Address::offset_i32(rbp(), i32::from(<Self::ABI as ABI>::word_bytes())),
++                scratch.writable(),
++            )?;
++            masm.store_ptr(scratch.inner(), Address::offset(rsp(), 0))?;
++            masm.load_ptr(Address::offset(rbp(), 0), scratch.writable())?;
++            masm.store_ptr(scratch.inner(), Address::offset(rsp(), word_bytes))?;
++            wasmtime_environ::error::Ok(())
++        })?;
++
++        move_args(self, scratch_size)?;
++
++        self.with_scratch::<IntScratch, _>(|masm, scratch| {
++            // Slide the original return address so that the end of the
++            // incoming argument area remains anchored across a chain
++            // of tail calls, then discard this frame.
++            masm.load_ptr(Address::offset(rsp(), 0), scratch.writable())?;
++            masm.store_ptr(
++                scratch.inner(),
++                Address::offset_i32(rbp(), return_address_offset),
++            )?;
++            masm.load_ptr(Address::offset(rsp(), word_bytes), scratch.writable())?;
++            masm.asm.lea(
++                &Address::offset_i32(rbp(), return_address_offset),
++                writable!(rsp()),
++                OperandSize::S64,
++            );
++            masm.asm
++                .mov_rr(scratch.inner(), writable!(rbp()), OperandSize::S64);
++
++            wasmtime_environ::error::Ok(())
++        })
++    }
++
++    fn tail_jump(&mut self, callee: CalleeKind) {
++        match callee {
++            CalleeKind::Indirect(reg) => self.asm.tail_jump_with_reg(reg),
++            CalleeKind::Direct(name) => self.asm.tail_jump_with_name(name),
++        }
++    }
++
+     fn load_ptr(&mut self, src: Self::Address, dst: WritableReg) -> Result<()> {
+         self.load(src, dst, self.ptr_size)
+     }
+@@ -934,10 +1041,51 @@ impl Masm for MacroAssembler {
+         Ok(())
+     }
+ 
+-    fn frame_restore(&mut self) -> Result<()> {
++    fn epilogue(&mut self, locals_size: u32, stack_args_size: u32) -> Result<()> {
++        if stack_args_size == 0 {
++            self.free_stack(locals_size)?;
++            return self.frame_restore(0);
++        }
++
++        // At this boundary SP + locals_size == FP. Move the return address up
++        // by the argument-area size, then discard the frame and finish with a
++        // plain RET instead of an immediate-pop RET.
++        assert_eq!(self.sp_offset, locals_size);
++        let destination = stack_args_size.checked_add(8).unwrap();
++        let sp_destination = locals_size.checked_add(destination).unwrap();
++        self.with_scratch::<IntScratch, _>(|masm, scratch| {
++            // Use SP-relative addressing when all displacements and the ADD
++            // fit signed 8-bit encodings; use FP-relative addressing otherwise.
++            if let Ok(destination) = i8::try_from(sp_destination) {
++                let return_slot = locals_size.checked_add(8).unwrap();
++                masm.load_ptr(Address::offset(rsp(), return_slot), scratch.writable())?;
++                masm.store_ptr(scratch.inner(), Address::offset(rsp(), sp_destination))?;
++                masm.load_ptr(Address::offset(rsp(), locals_size), writable!(rbp()))?;
++                masm.asm.add_ir8(destination, writable!(rsp()));
++            } else {
++                masm.load_ptr(Address::offset(rbp(), 8), scratch.writable())?;
++                masm.store_ptr(scratch.inner(), Address::offset(rbp(), destination))?;
++                masm.asm.lea(
++                    &Address::offset(rbp(), destination),
++                    scratch.writable(),
++                    OperandSize::S64,
++                );
++                masm.load_ptr(Address::offset(rbp(), 0), writable!(rbp()))?;
++                masm.asm
++                    .mov_rr(scratch.inner(), writable!(rsp()), OperandSize::S64);
++            }
++            // Both paths finish reading the old frame before advancing SP.
++            masm.sp_offset = 0;
++            wasmtime_environ::error::Ok(())
++        })?;
++        self.asm.ret(0);
++        Ok(())
++    }
++
++    fn frame_restore(&mut self, stack_args_size: u32) -> Result<()> {
+         debug_assert_eq!(self.sp_offset, 0);
+         self.asm.pop_r(writable!(rbp()));
+-        self.asm.ret();
++        self.asm.ret(u16::try_from(stack_args_size)?);
+         Ok(())
+     }
+ 
+@@ -953,6 +1101,10 @@ impl Masm for MacroAssembler {
+         Ok(Address::offset(reg, offset))
+     }
+ 
++    fn address_at_fp(&self, offset: i64) -> Result<Self::Address> {
++        Ok(Address::offset_i32(rbp(), i32::try_from(offset)?))
++    }
++
+     fn cmp(&mut self, src1: Reg, src2: RegImm, size: OperandSize) -> Result<()> {
+         match src2 {
+             RegImm::Imm(imm) => {
+diff --git a/winch/codegen/src/masm.rs b/winch/codegen/src/masm.rs
+index 62c8318..6c151fa 100644
+--- a/winch/codegen/src/masm.rs
++++ b/winch/codegen/src/masm.rs
+@@ -1,6 +1,6 @@
+ use crate::Result;
+ use crate::abi::{self, LocalSlot, align_to};
+-use crate::codegen::{CodeGenContext, Emission, FuncEnv};
++use crate::codegen::{CodeGenContext, Emission, FuncEnv, TailCallPlan};
+ use crate::isa::{
+     CallingConvention,
+     reg::{Reg, RegClass, WritableReg, writable},
+@@ -1406,14 +1406,15 @@ pub(crate) trait MacroAssembler {
+     fn frame_setup(&mut self) -> Result<()>;
+ 
+     /// Generate the frame restore sequence.
+-    fn frame_restore(&mut self) -> Result<()>;
++    fn frame_restore(&mut self, stack_args_size: u32) -> Result<()>;
+ 
+     /// Emit a stack check.
+     fn check_stack(&mut self, vmctx: Reg) -> Result<()>;
+ 
+     /// Emit the function epilogue.
+-    fn epilogue(&mut self) -> Result<()> {
+-        self.frame_restore()
++    fn epilogue(&mut self, locals_size: u32, stack_args_size: u32) -> Result<()> {
++        self.free_stack(locals_size)?;
++        self.frame_restore(stack_args_size)
+     }
+ 
+     /// Reserve stack space.
+@@ -1422,6 +1423,14 @@ pub(crate) trait MacroAssembler {
+     /// Free stack space.
+     fn free_stack(&mut self, bytes: u32) -> Result<()>;
+ 
++    /// Reclaim stack space after the callee returns.
++    ///
++    /// `callee_pop_size` bytes have already been removed by a default-ABI
++    /// callee. The implementation must update its abstract stack accounting
++    /// for those bytes and physically free only the remaining caller-owned
++    /// space, including alignment padding and any consumed argument spills.
++    fn restore_stack_after_call(&mut self, reserved_size: u32, callee_pop_size: u32) -> Result<()>;
++
+     /// Reset the stack pointer to the given offset;
+     ///
+     /// Used to reset the stack pointer to a given offset
+@@ -1449,6 +1458,9 @@ pub(crate) trait MacroAssembler {
+     /// of the given register.
+     fn address_at_reg(&self, reg: Reg, offset: u32) -> Result<Self::Address>;
+ 
++    /// Construct an address relative to the frame pointer.
++    fn address_at_fp(&self, offset: i64) -> Result<Self::Address>;
++
+     /// Emit a function call to either a local or external function.
+     fn call(
+         &mut self,
+@@ -1456,6 +1468,28 @@ pub(crate) trait MacroAssembler {
+         f: impl FnMut(&mut Self) -> Result<(CalleeKind, CallingConvention)>,
+     ) -> Result<u32>;
+ 
++    /// Finish replacing a frame when the caller and tail callee have equally
++    /// sized incoming stack-argument areas.
++    fn finish_tail_call_same_size(&mut self) -> Result<()>;
++
++    /// Finish replacing a frame for a tail callee with no stack arguments.
++    fn finish_tail_call_empty(&mut self, plan: TailCallPlan) -> Result<()>;
++
++    /// Preserve the frame state that a resized argument move may overwrite,
++    /// invoke `move_args`, and then finish replacing the current frame.
++    ///
++    /// `move_args` receives the distance from the current stack pointer to the
++    /// staged argument block. A callback is used because an implementation may
++    /// need to keep scratch registers live across the argument move.
++    fn with_tail_call_resize(
++        &mut self,
++        plan: TailCallPlan,
++        move_args: impl FnOnce(&mut Self, u32) -> Result<()>,
++    ) -> Result<()>;
++
++    /// Jump to a tail callee without adding a return address.
++    fn tail_jump(&mut self, callee: CalleeKind);
++
+     /// Acquire a scratch register and execute the given callback.
+     fn with_scratch<T: ScratchType, R>(&mut self, f: impl FnOnce(&mut Self, Scratch) -> R) -> R;
+ 
+diff --git a/winch/codegen/src/visitor.rs b/winch/codegen/src/visitor.rs
+index 2d6228c..4645d58 100644
+--- a/winch/codegen/src/visitor.rs
++++ b/winch/codegen/src/visitor.rs
+@@ -190,6 +190,7 @@ macro_rules! def_unsupported {
+     (emit LocalGet $($rest:tt)*) => {};
+     (emit LocalSet $($rest:tt)*) => {};
+     (emit Call $($rest:tt)*) => {};
++    (emit ReturnCall $($rest:tt)*) => {};
+     (emit End $($rest:tt)*) => {};
+     (emit Nop $($rest:tt)*) => {};
+     (emit If $($rest:tt)*) => {};
+@@ -211,6 +212,7 @@ macro_rules! def_unsupported {
+     (emit Drop $($rest:tt)*) => {};
+     (emit BrTable $($rest:tt)*) => {};
+     (emit CallIndirect $($rest:tt)*) => {};
++    (emit ReturnCallIndirect $($rest:tt)*) => {};
+     (emit TableInit $($rest:tt)*) => {};
+     (emit TableCopy $($rest:tt)*) => {};
+     (emit TableGet $($rest:tt)*) => {};
+@@ -1683,6 +1685,21 @@ where
+         Ok(())
+     }
+ 
++    fn visit_return_call(&mut self, index: u32) -> Self::Output {
++        // The callee charges its own frame on entry
++        self.emit_semantic_stack_exit()?;
++        let callee = self.env.callee_from_index(FuncIndex::from_u32(index));
++        FnCall::emit_return::<M>(
++            &mut self.env,
++            self.masm,
++            &mut self.context,
++            self.sig.params_stack_size(),
++            callee,
++        )?;
++        self.context.reachable = false;
++        Ok(())
++    }
++
+     fn visit_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
+         // Spill now because `emit_table_get` and the `FnCall::emit`
+         // invocations will both trigger spills since they both call functions.
+@@ -1715,6 +1732,39 @@ where
+         Ok(())
+     }
+ 
++    fn visit_return_call_indirect(&mut self, type_index: u32, table_index: u32) -> Self::Output {
++        self.emit_semantic_stack_exit()?;
++        // As with a normal indirect call, spill before table lookup because
++        // lazy funcref initialization can itself make a call.
++        self.context.spill(self.masm)?;
++
++        let type_index = TypeIndex::from_u32(type_index);
++        let table_index = TableIndex::from_u32(table_index);
++
++        self.emit_table_get(table_index)?;
++
++        let funcref_ptr = self
++            .context
++            .stack
++            .peek()
++            .map(|v| v.unwrap_reg())
++            .ok_or_else(|| CodeGenError::missing_values_in_stack())?;
++        self.masm
++            .trapz(funcref_ptr.into(), TRAP_INDIRECT_CALL_TO_NULL)?;
++        self.emit_typecheck_funcref(funcref_ptr.into(), type_index)?;
++
++        let callee = self.env.funcref(type_index);
++        FnCall::emit_return::<M>(
++            &mut self.env,
++            self.masm,
++            &mut self.context,
++            self.sig.params_stack_size(),
++            callee,
++        )?;
++        self.context.reachable = false;
++        Ok(())
++    }
++
+     fn visit_table_init(&mut self, elem: u32, table: u32) -> Self::Output {
+         self.emit_table_init(ElemIndex::from_u32(elem), TableIndex::from_u32(table))
+     }
+@@ -1850,6 +1900,12 @@ where
+             &mut self.context,
+         )?);
+ 
++        // Unreachable loops still need a control frame, but must not emit
++        // runtime-limit checks against a potentially unwound stack frame.
++        if !self.context.reachable {
++            return Ok(());
++        }
++
+         self.maybe_emit_epoch_check()?;
+         self.maybe_emit_fuel_check()
+     }

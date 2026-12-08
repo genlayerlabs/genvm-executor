@@ -1,0 +1,1554 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kp2pml30 <kp2pml30@gmail.com>
+Date: Tue, 8 Dec 2026 20:30:02 +0900
+Subject: [PATCH] =?UTF-8?q?feat(wasm):=20apply=20genvm=20stack=20limits=20?=
+ =?UTF-8?q?and=20float=20traps=20under=20winch=20=E2=9C=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Winch emits code in a single pass, so the value-slot charge comes from a
+pre-pass that mirrors the Cranelift translator's operand-stack accounting;
+debug builds assert both agree on every function Cranelift compiles.
+---
+ .../src/translate/code_translator.rs          | 229 +------
+ .../src/translate/func_translator.rs          |  39 +-
+ crates/environ/src/genvm.rs                   | 618 ++++++++++++++++++
+ crates/environ/src/lib.rs                     |   2 +
+ winch/codegen/src/codegen/mod.rs              | 107 ++-
+ 5 files changed, 761 insertions(+), 234 deletions(-)
+ create mode 100644 crates/environ/src/genvm.rs
+
+diff --git a/crates/cranelift/src/translate/code_translator.rs b/crates/cranelift/src/translate/code_translator.rs
+index 025ebf1..d001130 100644
+--- a/crates/cranelift/src/translate/code_translator.rs
++++ b/crates/cranelift/src/translate/code_translator.rs
+@@ -144,6 +144,11 @@ pub fn translate_operator(
+         return Ok(());
+     }
+ 
++    if !environ.are_floats_enabled() && wasmtime_environ::is_nondet_float_op(op) {
++        environ.trap_nondet_instruction(builder);
++        return Ok(());
++    }
++
+     // Given that we believe the current block is reachable, the FunctionBuilder ought to agree.
+     debug_assert!(!builder.is_unreachable());
+     let srcloc = builder.srcloc();
+@@ -1078,195 +1083,120 @@ pub fn translate_operator(
+             environ.stacks.push1(builder.ins().ireduce(I32, val));
+         }
+         Operator::F32Sqrt | Operator::F64Sqrt => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().sqrt(arg));
+         }
+         Operator::F32Ceil => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.ceil_f32(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64Ceil => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.ceil_f64(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32Floor => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.floor_f32(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64Floor => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.floor_f64(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32Trunc => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.trunc_f32(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64Trunc => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.trunc_f64(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32Nearest => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.nearest_f32(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64Nearest => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             let result = environ.nearest_f64(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32Abs | Operator::F64Abs => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fabs(val));
+         }
+         Operator::F32Neg | Operator::F64Neg => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fneg(arg));
+         }
+         Operator::F64ConvertI64U | Operator::F64ConvertI32U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fcvt_from_uint(F64, val));
+         }
+         Operator::F64ConvertI64S | Operator::F64ConvertI32S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fcvt_from_sint(F64, val));
+         }
+         Operator::F32ConvertI64S | Operator::F32ConvertI32S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fcvt_from_sint(F32, val));
+         }
+         Operator::F32ConvertI64U | Operator::F32ConvertI32U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fcvt_from_uint(F32, val));
+         }
+         Operator::F64PromoteF32 => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fpromote(F64, val));
+         }
+         Operator::F32DemoteF64 => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ.stacks.push1(builder.ins().fdemote(F32, val));
+         }
+         Operator::I64TruncF64S | Operator::I64TruncF32S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             let result = environ.translate_fcvt_to_sint(builder, I64, val);
+             environ.stacks.push1(result);
+         }
+         Operator::I32TruncF64S | Operator::I32TruncF32S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             let result = environ.translate_fcvt_to_sint(builder, I32, val);
+             environ.stacks.push1(result);
+         }
+         Operator::I64TruncF64U | Operator::I64TruncF32U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             let result = environ.translate_fcvt_to_uint(builder, I64, val);
+             environ.stacks.push1(result);
+         }
+         Operator::I32TruncF64U | Operator::I32TruncF32U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             let result = environ.translate_fcvt_to_uint(builder, I32, val);
+             environ.stacks.push1(result);
+         }
+         Operator::I64TruncSatF64S | Operator::I64TruncSatF32S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ
+                 .stacks
+                 .push1(builder.ins().fcvt_to_sint_sat(I64, val));
+         }
+         Operator::I32TruncSatF64S | Operator::I32TruncSatF32S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ
+                 .stacks
+                 .push1(builder.ins().fcvt_to_sint_sat(I32, val));
+         }
+         Operator::I64TruncSatF64U | Operator::I64TruncSatF32U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ
+                 .stacks
+                 .push1(builder.ins().fcvt_to_uint_sat(I64, val));
+         }
+         Operator::I32TruncSatF64U | Operator::I32TruncSatF32U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let val = environ.stacks.pop1();
+             environ
+                 .stacks
+@@ -1364,9 +1294,6 @@ pub fn translate_operator(
+             environ.stacks.push1(builder.ins().rotr(arg1, arg2));
+         }
+         Operator::F32Add | Operator::F64Add => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fadd(arg1, arg2));
+         }
+@@ -1375,9 +1302,6 @@ pub fn translate_operator(
+             environ.stacks.push1(builder.ins().isub(arg1, arg2));
+         }
+         Operator::F32Sub | Operator::F64Sub => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fsub(arg1, arg2));
+         }
+@@ -1386,16 +1310,10 @@ pub fn translate_operator(
+             environ.stacks.push1(builder.ins().imul(arg1, arg2));
+         }
+         Operator::F32Mul | Operator::F64Mul => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fmul(arg1, arg2));
+         }
+         Operator::F32Div | Operator::F64Div => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fdiv(arg1, arg2));
+         }
+@@ -1420,23 +1338,14 @@ pub fn translate_operator(
+             environ.stacks.push1(result);
+         }
+         Operator::F32Min | Operator::F64Min => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fmin(arg1, arg2));
+         }
+         Operator::F32Max | Operator::F64Max => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fmax(arg1, arg2));
+         }
+         Operator::F32Copysign | Operator::F64Copysign => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (arg1, arg2) = environ.stacks.pop2();
+             environ.stacks.push1(builder.ins().fcopysign(arg1, arg2));
+         }
+@@ -2192,51 +2101,30 @@ pub fn translate_operator(
+             translate_vector_fcmp(FloatCC::GreaterThanOrEqual, type_of(op), builder, environ)
+         }
+         Operator::F32x4Add | Operator::F64x2Add => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b) = pop2_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fadd(a, b))
+         }
+         Operator::F32x4Sub | Operator::F64x2Sub => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b) = pop2_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fsub(a, b))
+         }
+         Operator::F32x4Mul | Operator::F64x2Mul => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b) = pop2_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fmul(a, b))
+         }
+         Operator::F32x4Div | Operator::F64x2Div => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b) = pop2_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fdiv(a, b))
+         }
+         Operator::F32x4Max | Operator::F64x2Max => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b) = pop2_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fmax(a, b))
+         }
+         Operator::F32x4Min | Operator::F64x2Min => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b) = pop2_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fmin(a, b))
+         }
+         Operator::F32x4PMax | Operator::F64x2PMax => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             // Note the careful ordering here with respect to `fcmp` and
+             // `bitselect`. This matches the spec definition of:
+             //
+@@ -2250,9 +2138,6 @@ pub fn translate_operator(
+             environ.stacks.push1(builder.ins().bitselect(cmp, b, a))
+         }
+         Operator::F32x4PMin | Operator::F64x2PMin => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             // Note the careful ordering here which is similar to `pmax` above:
+             //
+             //  fpmin(z1, z2) =
+@@ -2265,44 +2150,26 @@ pub fn translate_operator(
+             environ.stacks.push1(builder.ins().bitselect(cmp, b, a))
+         }
+         Operator::F32x4Sqrt | Operator::F64x2Sqrt => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().sqrt(a))
+         }
+         Operator::F32x4Neg | Operator::F64x2Neg => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fneg(a))
+         }
+         Operator::F32x4Abs | Operator::F64x2Abs => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, type_of(op), builder);
+             environ.stacks.push1(builder.ins().fabs(a))
+         }
+         Operator::F32x4ConvertI32x4S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, I32X4, builder);
+             environ.stacks.push1(builder.ins().fcvt_from_sint(F32X4, a))
+         }
+         Operator::F32x4ConvertI32x4U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, I32X4, builder);
+             environ.stacks.push1(builder.ins().fcvt_from_uint(F32X4, a))
+         }
+         Operator::F64x2ConvertLowI32x4S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, I32X4, builder);
+             let widened_a = builder.ins().swiden_low(a);
+             environ
+@@ -2310,9 +2177,6 @@ pub fn translate_operator(
+                 .push1(builder.ins().fcvt_from_sint(F64X2, widened_a));
+         }
+         Operator::F64x2ConvertLowI32x4U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, I32X4, builder);
+             let widened_a = builder.ins().uwiden_low(a);
+             environ
+@@ -2320,32 +2184,20 @@ pub fn translate_operator(
+                 .push1(builder.ins().fcvt_from_uint(F64X2, widened_a));
+         }
+         Operator::F64x2PromoteLowF32x4 => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F32X4, builder);
+             environ.stacks.push1(builder.ins().fvpromote_low(a));
+         }
+         Operator::F32x4DemoteF64x2Zero => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F64X2, builder);
+             environ.stacks.push1(builder.ins().fvdemote(a));
+         }
+         Operator::I32x4TruncSatF32x4S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F32X4, builder);
+             environ
+                 .stacks
+                 .push1(builder.ins().fcvt_to_sint_sat(I32X4, a))
+         }
+         Operator::I32x4TruncSatF64x2SZero => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F64X2, builder);
+             let converted_a = builder.ins().fcvt_to_sint_sat(I64X2, a);
+             let handle = builder.func.dfg.constants.insert(vec![0u8; 16].into());
+@@ -2368,18 +2220,12 @@ pub fn translate_operator(
+         // perhaps for other backends too) should be added and the codegen for
+         // the relaxed instruction should conditionally be different.
+         Operator::I32x4RelaxedTruncF32x4U | Operator::I32x4TruncSatF32x4U => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F32X4, builder);
+             environ
+                 .stacks
+                 .push1(builder.ins().fcvt_to_uint_sat(I32X4, a))
+         }
+         Operator::I32x4RelaxedTruncF64x2UZero | Operator::I32x4TruncSatF64x2UZero => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F64X2, builder);
+             let zero_constant = builder.func.dfg.constants.insert(vec![0u8; 16].into());
+             let result = if environ.is_x86() && !environ.isa().has_round() {
+@@ -2500,65 +2346,41 @@ pub fn translate_operator(
+                 .push1(builder.ins().iadd_pairwise(widen_low, widen_high));
+         }
+         Operator::F32x4Ceil => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F32X4, builder);
+             let result = environ.ceil_f32x4(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64x2Ceil => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F64X2, builder);
+             let result = environ.ceil_f64x2(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32x4Floor => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F32X4, builder);
+             let result = environ.floor_f32x4(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64x2Floor => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F64X2, builder);
+             let result = environ.floor_f64x2(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32x4Trunc => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F32X4, builder);
+             let result = environ.trunc_f32x4(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64x2Trunc => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F64X2, builder);
+             let result = environ.trunc_f64x2(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F32x4Nearest => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F32X4, builder);
+             let result = environ.nearest_f32x4(builder, arg);
+             environ.stacks.push1(result);
+         }
+         Operator::F64x2Nearest => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let arg = pop1_with_bitcast(environ, F64X2, builder);
+             let result = environ.nearest_f64x2(builder, arg);
+             environ.stacks.push1(result);
+@@ -2661,9 +2483,6 @@ pub fn translate_operator(
+         }
+ 
+         Operator::F32x4RelaxedMax | Operator::F64x2RelaxedMax => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let ty = type_of(op);
+             let (a, b) = pop2_with_bitcast(environ, ty, builder);
+             environ.stacks.push1(
+@@ -2683,9 +2502,6 @@ pub fn translate_operator(
+         }
+ 
+         Operator::F32x4RelaxedMin | Operator::F64x2RelaxedMin => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let ty = type_of(op);
+             let (a, b) = pop2_with_bitcast(environ, ty, builder);
+             environ.stacks.push1(
+@@ -2711,34 +2527,22 @@ pub fn translate_operator(
+         }
+ 
+         Operator::F32x4RelaxedMadd => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b, c) = pop3_with_bitcast(environ, type_of(op), builder);
+             let result = environ.fma_f32x4(builder, a, b, c);
+             environ.stacks.push1(result);
+         }
+         Operator::F64x2RelaxedMadd => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b, c) = pop3_with_bitcast(environ, type_of(op), builder);
+             let result = environ.fma_f64x2(builder, a, b, c);
+             environ.stacks.push1(result);
+         }
+         Operator::F32x4RelaxedNmadd => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b, c) = pop3_with_bitcast(environ, type_of(op), builder);
+             let a = builder.ins().fneg(a);
+             let result = environ.fma_f32x4(builder, a, b, c);
+             environ.stacks.push1(result);
+         }
+         Operator::F64x2RelaxedNmadd => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let (a, b, c) = pop3_with_bitcast(environ, type_of(op), builder);
+             let a = builder.ins().fneg(a);
+             let result = environ.fma_f64x2(builder, a, b, c);
+@@ -2768,9 +2572,6 @@ pub fn translate_operator(
+         }
+ 
+         Operator::I32x4RelaxedTruncF32x4S => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F32X4, builder);
+             environ.stacks.push1(
+                 if environ.relaxed_simd_deterministic() || !environ.is_x86() {
+@@ -2783,9 +2584,6 @@ pub fn translate_operator(
+             )
+         }
+         Operator::I32x4RelaxedTruncF64x2SZero => {
+-            if float_op_unreachable_check(environ, builder) {
+-                return Ok(());
+-            }
+             let a = pop1_with_bitcast(environ, F64X2, builder);
+             let converted_a = if environ.relaxed_simd_deterministic() || !environ.is_x86() {
+                 // Deterministic semantics are to match the
+@@ -4304,9 +4102,6 @@ fn translate_vector_icmp(
+ }
+ 
+ fn translate_fcmp(cc: FloatCC, builder: &mut FunctionBuilder, env: &mut FuncEnvironment<'_>) {
+-    if float_op_unreachable_check(env, builder) {
+-        return;
+-    }
+     let (arg0, arg1) = env.stacks.pop2();
+     let val = builder.ins().fcmp(cc, arg0, arg1);
+     env.stacks.push1(builder.ins().uextend(I32, val));
+@@ -4318,9 +4113,6 @@ fn translate_vector_fcmp(
+     builder: &mut FunctionBuilder,
+     env: &mut FuncEnvironment<'_>,
+ ) {
+-    if float_op_unreachable_check(env, builder) {
+-        return;
+-    }
+     let (a, b) = env.stacks.pop2();
+     let bitcast_a = optionally_bitcast_vector(a, needed_type, builder);
+     let bitcast_b = optionally_bitcast_vector(b, needed_type, builder);
+@@ -4901,14 +4693,3 @@ fn create_catch_block(
+ 
+     Ok(block)
+ }
+-
+-fn float_op_unreachable_check(
+-    environ: &mut FuncEnvironment<'_>,
+-    builder: &mut FunctionBuilder,
+-) -> bool {
+-    if environ.are_floats_enabled() {
+-        return false;
+-    }
+-    environ.trap_nondet_instruction(builder);
+-    return true;
+-}
+diff --git a/crates/cranelift/src/translate/func_translator.rs b/crates/cranelift/src/translate/func_translator.rs
+index 1b448fe..ab48f74 100644
+--- a/crates/cranelift/src/translate/func_translator.rs
++++ b/crates/cranelift/src/translate/func_translator.rs
+@@ -119,7 +119,17 @@ impl FuncTranslator {
+             .block_param_vars
+             .insert(exit_block, return_vars);
+ 
+-        parse_function_body(validator, reader, &mut builder, environ)?;
++        let _shared_max_stack = parse_function_body(validator, reader, &mut builder, environ)?;
++
++        // Winch charges the count computed by `ValueStackSlots`; both
++        // backends must charge the same number of slots.
++        #[cfg(debug_assertions)]
++        if let Some(shared) = _shared_max_stack {
++            assert_eq!(
++                shared, environ.stacks.max_stack,
++                "shared value-stack accounting diverged from the Cranelift translator"
++            );
++        }
+ 
+         let total_slots =
+             num_params as u64 + u64::from(total_locals) + environ.stacks.max_stack as u64;
+@@ -309,7 +319,7 @@ fn parse_function_body(
+     reader: BinaryReader,
+     builder: &mut FunctionBuilder,
+     environ: &mut FuncEnvironment<'_>,
+-) -> WasmResult<()> {
++) -> WasmResult<Option<usize>> {
+     // The control stack is initialized with a single block representing the whole function.
+     debug_assert_eq!(
+         environ.stacks.control_stack.len(),
+@@ -322,14 +332,37 @@ fn parse_function_body(
+     let mut reader = OperatorsReader::new(reader);
+     let mut operand_types = vec![];
+ 
++    let mut shared_slots = cfg!(debug_assertions).then(|| {
++        wasmtime_environ::ValueStackSlots::new(
++            environ.stacks.control_stack[0].num_return_values(),
++            environ.are_floats_enabled(),
++        )
++    });
++
+     while !reader.eof() {
+         let pos = reader.original_position();
+         builder.set_srcloc(cur_srcloc(&reader.get_binary_reader()));
+ 
+         let op = reader.read()?;
+         environ.next_srcloc = cur_srcloc(&reader.get_binary_reader());
++        let height_before = validator.operand_stack_height();
+         let operand_types =
+             validate_op_and_get_operand_types(validator, environ, &mut operand_types, &op, pos)?;
++        if let Some(slots) = &mut shared_slots {
++            let height_after = validator.operand_stack_height();
++            if slots
++                .visit(
++                    &op,
++                    height_before,
++                    height_after,
++                    environ.module,
++                    validator.resources(),
++                )
++                .is_err()
++            {
++                shared_slots = None;
++            }
++        }
+ 
+         environ.before_translate_operator(&op, operand_types, builder)?;
+         translate_operator(validator, &op, operand_types, builder, environ)?;
+@@ -358,7 +391,7 @@ fn parse_function_body(
+     environ.stacks.stack.clear();
+     environ.stacks.stack_shape.clear();
+ 
+-    Ok(())
++    Ok(shared_slots.map(|slots| slots.max_stack()))
+ }
+ 
+ fn validate_op_and_get_operand_types<'a>(
+diff --git a/crates/environ/src/genvm.rs b/crates/environ/src/genvm.rs
+new file mode 100644
+index 0000000..3e78add
+--- /dev/null
++++ b/crates/environ/src/genvm.rs
+@@ -0,0 +1,618 @@
++//! GenVM determinism rules that every compiler backend must apply identically.
++
++use crate::prelude::*;
++use crate::{MemoryIndex, Module, WasmResult, wasm_unsupported};
++use wasmparser::{
++    BinaryReader, BlockType, FuncValidator, MemArg, Operator, OperatorsReader, WasmModuleResources,
++};
++
++/// Whether `op` traps with `Trap::NondetInstruction` when floats are disabled.
++///
++/// Loads, stores, constants, bitcasts and bit-exact lane copies stay allowed:
++/// they cannot observe rounding or NaN payloads.
++pub fn is_nondet_float_op(op: &Operator<'_>) -> bool {
++    use Operator::*;
++    matches!(
++        op,
++        F32Eq
++            | F32Ne
++            | F32Lt
++            | F32Gt
++            | F32Le
++            | F32Ge
++            | F64Eq
++            | F64Ne
++            | F64Lt
++            | F64Gt
++            | F64Le
++            | F64Ge
++            | F32x4Eq
++            | F32x4Ne
++            | F32x4Lt
++            | F32x4Gt
++            | F32x4Le
++            | F32x4Ge
++            | F64x2Eq
++            | F64x2Ne
++            | F64x2Lt
++            | F64x2Gt
++            | F64x2Le
++            | F64x2Ge
++            | F32Abs
++            | F32Add
++            | F32Ceil
++            | F32ConvertI32S
++            | F32ConvertI32U
++            | F32ConvertI64S
++            | F32ConvertI64U
++            | F32Copysign
++            | F32DemoteF64
++            | F32Div
++            | F32Floor
++            | F32Max
++            | F32Min
++            | F32Mul
++            | F32Nearest
++            | F32Neg
++            | F32Sqrt
++            | F32Sub
++            | F32Trunc
++            | F64Abs
++            | F64Add
++            | F64Ceil
++            | F64ConvertI32S
++            | F64ConvertI32U
++            | F64ConvertI64S
++            | F64ConvertI64U
++            | F64Copysign
++            | F64Div
++            | F64Floor
++            | F64Max
++            | F64Min
++            | F64Mul
++            | F64Nearest
++            | F64Neg
++            | F64PromoteF32
++            | F64Sqrt
++            | F64Sub
++            | F64Trunc
++            | I32TruncF32S
++            | I32TruncF32U
++            | I32TruncF64S
++            | I32TruncF64U
++            | I64TruncF32S
++            | I64TruncF32U
++            | I64TruncF64S
++            | I64TruncF64U
++            | I32TruncSatF32S
++            | I32TruncSatF32U
++            | I32TruncSatF64S
++            | I32TruncSatF64U
++            | I64TruncSatF32S
++            | I64TruncSatF32U
++            | I64TruncSatF64S
++            | I64TruncSatF64U
++            | F32x4Abs
++            | F32x4Add
++            | F32x4Ceil
++            | F32x4ConvertI32x4S
++            | F32x4ConvertI32x4U
++            | F32x4DemoteF64x2Zero
++            | F32x4Div
++            | F32x4Floor
++            | F32x4Max
++            | F32x4Min
++            | F32x4Mul
++            | F32x4Nearest
++            | F32x4Neg
++            | F32x4PMax
++            | F32x4PMin
++            | F32x4RelaxedMadd
++            | F32x4RelaxedMax
++            | F32x4RelaxedMin
++            | F32x4RelaxedNmadd
++            | F32x4Sqrt
++            | F32x4Sub
++            | F32x4Trunc
++            | F64x2Abs
++            | F64x2Add
++            | F64x2Ceil
++            | F64x2ConvertLowI32x4S
++            | F64x2ConvertLowI32x4U
++            | F64x2Div
++            | F64x2Floor
++            | F64x2Max
++            | F64x2Min
++            | F64x2Mul
++            | F64x2Nearest
++            | F64x2Neg
++            | F64x2PMax
++            | F64x2PMin
++            | F64x2PromoteLowF32x4
++            | F64x2RelaxedMadd
++            | F64x2RelaxedMax
++            | F64x2RelaxedMin
++            | F64x2RelaxedNmadd
++            | F64x2Sqrt
++            | F64x2Sub
++            | F64x2Trunc
++            | I32x4RelaxedTruncF32x4S
++            | I32x4RelaxedTruncF32x4U
++            | I32x4RelaxedTruncF64x2SZero
++            | I32x4RelaxedTruncF64x2UZero
++            | I32x4TruncSatF32x4S
++            | I32x4TruncSatF32x4U
++            | I32x4TruncSatF64x2SZero
++            | I32x4TruncSatF64x2UZero
++    )
++}
++
++#[derive(Clone, Copy)]
++enum FrameKind {
++    Block,
++    Loop,
++    If {
++        head_is_reachable: bool,
++        consequent_ends_reachable: Option<bool>,
++    },
++}
++
++#[derive(Clone, Copy)]
++struct Frame {
++    kind: FrameKind,
++    original_stack_size: usize,
++    num_params: usize,
++    num_results: usize,
++    exit_is_branched_to: bool,
++}
++
++/// Counts the operand-stack slots a function charges against the semantic
++/// value-stack limit.
++///
++/// The count is the deepest operand stack the Cranelift translator builds, so
++/// it follows Cranelift's reachability rules rather than the validator's: code
++/// that Cranelift proves unreachable, such as the rest of a block whose end is
++/// never branched to, pushes nothing. `if` parameters are duplicated on the
++/// stack for the `else` arm and those copies are not counted.
++pub struct ValueStackSlots {
++    len: usize,
++    hidden: usize,
++    max: usize,
++    reachable: bool,
++    frames: Vec<Frame>,
++    floats_enabled: bool,
++}
++
++impl ValueStackSlots {
++    /// Starts counting a function body with `num_results` results.
++    pub fn new(num_results: usize, floats_enabled: bool) -> Self {
++        let mut frames = Vec::new();
++        frames.push(Frame {
++            kind: FrameKind::Block,
++            original_stack_size: 0,
++            num_params: 0,
++            num_results,
++            exit_is_branched_to: false,
++        });
++        Self {
++            len: 0,
++            hidden: 0,
++            max: 0,
++            reachable: true,
++            frames,
++            floats_enabled,
++        }
++    }
++
++    /// A branch to a loop targets its header, so it never makes the code after
++    /// the loop reachable.
++    fn branch_to(&mut self, relative_depth: u32) -> &Frame {
++        let frame = self.frame_at_depth(relative_depth);
++        if !matches!(frame.kind, FrameKind::Loop) {
++            frame.exit_is_branched_to = true;
++        }
++        frame
++    }
++
++    /// The deepest operand stack seen so far.
++    pub fn max_stack(&self) -> usize {
++        self.max
++    }
++
++    fn recalc(&mut self) {
++        self.max = self.max.max(self.len - self.hidden);
++    }
++
++    fn top(&mut self) -> &mut Frame {
++        self.frames.last_mut().expect("control stack is empty")
++    }
++
++    fn frame_at_depth(&mut self, relative_depth: u32) -> &mut Frame {
++        let i = self.frames.len() - 1 - relative_depth as usize;
++        &mut self.frames[i]
++    }
++
++    fn pop_frame(&mut self) -> Frame {
++        let frame = self.frames.pop().expect("control stack is empty");
++        if let FrameKind::If {
++            consequent_ends_reachable: None,
++            ..
++        } = frame.kind
++        {
++            self.hidden -= frame.num_params;
++        }
++        frame
++    }
++
++    fn finish_if_consequent(&mut self, reachable: bool) -> bool {
++        let frame = self.top();
++        let FrameKind::If {
++            head_is_reachable,
++            ref mut consequent_ends_reachable,
++        } = frame.kind
++        else {
++            unreachable!("`else` outside of an `if`")
++        };
++        debug_assert!(consequent_ends_reachable.is_none());
++        *consequent_ends_reachable = Some(reachable);
++        let num_params = frame.num_params;
++        self.hidden -= num_params;
++        head_is_reachable
++    }
++
++    /// Accounts for `op`, given the validator's operand-stack height before and
++    /// after validating it.
++    pub fn visit(
++        &mut self,
++        op: &Operator<'_>,
++        height_before: u32,
++        height_after: u32,
++        module: &Module,
++        resources: &impl WasmModuleResources,
++    ) -> WasmResult<()> {
++        check_supported(op)?;
++
++        if !self.reachable {
++            self.visit_unreachable(op);
++            return Ok(());
++        }
++
++        debug_assert_eq!(self.len - self.hidden, height_before as usize);
++
++        if !self.floats_enabled && is_nondet_float_op(op) {
++            self.reachable = false;
++            return Ok(());
++        }
++
++        match *op {
++            Operator::Unreachable
++            | Operator::Return
++            | Operator::ReturnCall { .. }
++            | Operator::ReturnCallIndirect { .. } => {
++                self.reachable = false;
++            }
++            Operator::Block { blockty } => {
++                let (num_params, num_results) = block_arity(resources, blockty);
++                self.frames.push(Frame {
++                    kind: FrameKind::Block,
++                    original_stack_size: self.len - num_params,
++                    num_params,
++                    num_results,
++                    exit_is_branched_to: false,
++                });
++            }
++            Operator::Loop { blockty } => {
++                let (num_params, num_results) = block_arity(resources, blockty);
++                self.frames.push(Frame {
++                    kind: FrameKind::Loop,
++                    original_stack_size: self.len - num_params,
++                    num_params,
++                    num_results,
++                    exit_is_branched_to: false,
++                });
++                self.recalc();
++            }
++            Operator::If { blockty } => {
++                let (num_params, num_results) = block_arity(resources, blockty);
++                self.len -= 1;
++                self.len += num_params;
++                self.hidden += num_params;
++                self.frames.push(Frame {
++                    kind: FrameKind::If {
++                        head_is_reachable: true,
++                        consequent_ends_reachable: None,
++                    },
++                    original_stack_size: self.len - num_params,
++                    num_params,
++                    num_results,
++                    exit_is_branched_to: false,
++                });
++            }
++            Operator::Else => {
++                let num_results = self.top().num_results;
++                if self.finish_if_consequent(true) {
++                    self.len -= num_results;
++                }
++            }
++            Operator::End => {
++                let frame = self.pop_frame();
++                self.len = truncated_len(&frame) + frame.num_results;
++                self.recalc();
++            }
++            Operator::Br { relative_depth } => {
++                let frame = self.branch_to(relative_depth);
++                let count = branch_arity(frame);
++                self.len -= count;
++                self.reachable = false;
++            }
++            Operator::BrIf { relative_depth } => {
++                self.len -= 1;
++                self.branch_to(relative_depth);
++            }
++            Operator::BrTable { ref targets } => {
++                for depth in targets.targets() {
++                    self.branch_to(depth?);
++                }
++                self.branch_to(targets.default());
++                self.reachable = false;
++            }
++            _ => {
++                if let Some((memarg, access_size)) = memory_access(op) {
++                    if access_statically_out_of_bounds(module, memarg, access_size) {
++                        self.reachable = false;
++                        return Ok(());
++                    }
++                }
++                self.len = self.len - height_before as usize + height_after as usize;
++                self.recalc();
++            }
++        }
++        Ok(())
++    }
++
++    fn visit_unreachable(&mut self, op: &Operator<'_>) {
++        match *op {
++            Operator::If { .. } => {
++                let len = self.len;
++                self.frames.push(Frame {
++                    kind: FrameKind::If {
++                        head_is_reachable: false,
++                        consequent_ends_reachable: None,
++                    },
++                    original_stack_size: len,
++                    num_params: 0,
++                    num_results: 0,
++                    exit_is_branched_to: false,
++                });
++            }
++            Operator::Block { .. } | Operator::Loop { .. } | Operator::TryTable { .. } => {
++                let len = self.len;
++                self.frames.push(Frame {
++                    kind: FrameKind::Block,
++                    original_stack_size: len,
++                    num_params: 0,
++                    num_results: 0,
++                    exit_is_branched_to: false,
++                });
++            }
++            Operator::Else => {
++                let original_stack_size = self.top().original_stack_size;
++                if self.finish_if_consequent(false) {
++                    self.reachable = true;
++                    self.len = original_stack_size;
++                }
++            }
++            Operator::End => {
++                let frame = self.pop_frame();
++                self.len = truncated_len(&frame);
++                let reachable_anyway = match frame.kind {
++                    FrameKind::Loop | FrameKind::Block => false,
++                    FrameKind::If {
++                        head_is_reachable,
++                        consequent_ends_reachable: None,
++                    } => head_is_reachable,
++                    FrameKind::If {
++                        head_is_reachable,
++                        consequent_ends_reachable: Some(consequent_ends_reachable),
++                    } => head_is_reachable && consequent_ends_reachable,
++                };
++                if frame.exit_is_branched_to || reachable_anyway {
++                    self.len += frame.num_results;
++                    self.recalc();
++                    self.reachable = true;
++                }
++            }
++            _ => {}
++        }
++    }
++}
++
++fn truncated_len(frame: &Frame) -> usize {
++    match frame.kind {
++        FrameKind::If { .. } => frame.original_stack_size - frame.num_params,
++        FrameKind::Block | FrameKind::Loop => frame.original_stack_size,
++    }
++}
++
++fn branch_arity(frame: &Frame) -> usize {
++    match frame.kind {
++        FrameKind::Loop => frame.num_params,
++        FrameKind::Block | FrameKind::If { .. } => frame.num_results,
++    }
++}
++
++fn block_arity(resources: &impl WasmModuleResources, blockty: BlockType) -> (usize, usize) {
++    match blockty {
++        BlockType::Empty => (0, 0),
++        BlockType::Type(_) => (0, 1),
++        BlockType::FuncType(index) => {
++            let ty = resources
++                .sub_type_at(index)
++                .expect("validated block type")
++                .unwrap_func();
++            (ty.params().len(), ty.results().len())
++        }
++    }
++}
++
++/// Cranelift turns an access whose static offset and size alone exceed the
++/// memory's maximum into an unconditional trap and stops translating the
++/// following unreachable code.
++fn access_statically_out_of_bounds(module: &Module, memarg: &MemArg, access_size: u64) -> bool {
++    let memory = &module.memories[MemoryIndex::from_u32(memarg.memory)];
++    let maximum = memory.maximum_byte_size().unwrap_or(u64::MAX);
++    match memarg.offset.checked_add(access_size) {
++        Some(offset_and_size) => offset_and_size > maximum,
++        None => true,
++    }
++}
++
++fn memory_access<'a>(op: &'a Operator<'_>) -> Option<(&'a MemArg, u64)> {
++    use Operator::*;
++    let memarg = match op {
++        I32Load { memarg }
++        | I64Load { memarg }
++        | F32Load { memarg }
++        | F64Load { memarg }
++        | I32Load8S { memarg }
++        | I32Load8U { memarg }
++        | I32Load16S { memarg }
++        | I32Load16U { memarg }
++        | I64Load8S { memarg }
++        | I64Load8U { memarg }
++        | I64Load16S { memarg }
++        | I64Load16U { memarg }
++        | I64Load32S { memarg }
++        | I64Load32U { memarg }
++        | I32Store { memarg }
++        | I64Store { memarg }
++        | F32Store { memarg }
++        | F64Store { memarg }
++        | I32Store8 { memarg }
++        | I32Store16 { memarg }
++        | I64Store8 { memarg }
++        | I64Store16 { memarg }
++        | I64Store32 { memarg }
++        | V128Load { memarg }
++        | V128Store { memarg }
++        | V128Load8x8S { memarg }
++        | V128Load8x8U { memarg }
++        | V128Load16x4S { memarg }
++        | V128Load16x4U { memarg }
++        | V128Load32x2S { memarg }
++        | V128Load32x2U { memarg }
++        | V128Load8Splat { memarg }
++        | V128Load16Splat { memarg }
++        | V128Load32Splat { memarg }
++        | V128Load64Splat { memarg }
++        | V128Load32Zero { memarg }
++        | V128Load64Zero { memarg }
++        | V128Load8Lane { memarg, .. }
++        | V128Load16Lane { memarg, .. }
++        | V128Load32Lane { memarg, .. }
++        | V128Load64Lane { memarg, .. }
++        | V128Store8Lane { memarg, .. }
++        | V128Store16Lane { memarg, .. }
++        | V128Store32Lane { memarg, .. }
++        | V128Store64Lane { memarg, .. } => memarg,
++        _ => return None,
++    };
++    // Every plain and SIMD access is naturally sized, so its size is the
++    // natural alignment the validator records.
++    Some((memarg, 1u64 << memarg.max_align))
++}
++
++macro_rules! supported_proposal {
++    (mvp) => {
++        true
++    };
++    (sign_extension) => {
++        true
++    };
++    (saturating_float_to_int) => {
++        true
++    };
++    (bulk_memory) => {
++        true
++    };
++    (reference_types) => {
++        true
++    };
++    (simd) => {
++        true
++    };
++    (relaxed_simd) => {
++        true
++    };
++    (tail_call) => {
++        true
++    };
++    ($other:ident) => {
++        false
++    };
++}
++
++macro_rules! define_check_supported {
++    ($(@$proposal:ident $op:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*) )*) => {
++        /// Rejects operators of proposals whose Cranelift reachability rules
++        /// (exceptions, typed references, atomics, ...) are not mirrored here;
++        /// none of them is enabled for GenVM.
++        fn check_supported(op: &Operator<'_>) -> WasmResult<()> {
++            let supported = match op {
++                $(
++                    Operator::$op $({ $($arg: _),* })? => supported_proposal!($proposal),
++                )*
++                _ => false,
++            };
++            if supported {
++                Ok(())
++            } else {
++                Err(wasm_unsupported!("value-stack accounting does not support {op:?}"))
++            }
++        }
++    };
++}
++
++wasmparser::for_each_operator!(define_check_supported);
++
++/// Total semantic value-stack slots of a function: its parameters and locals
++/// plus the deepest operand stack, see [`ValueStackSlots`].
++///
++/// `validator` and `body` must be positioned right after the local
++/// declarations; both are consumed by this pre-pass.
++pub fn function_value_stack_slots<T: WasmModuleResources>(
++    module: &Module,
++    mut validator: FuncValidator<T>,
++    body: BinaryReader<'_>,
++    num_results: usize,
++    floats_enabled: bool,
++) -> WasmResult<u32> {
++    let mut slots = ValueStackSlots::new(num_results, floats_enabled);
++    let mut reader = OperatorsReader::new(body);
++    while !reader.eof() {
++        let offset = reader.original_position();
++        let op = reader.read()?;
++        let height_before = validator.operand_stack_height();
++        validator.op(offset, &op)?;
++        let height_after = validator.operand_stack_height();
++        slots.visit(
++            &op,
++            height_before,
++            height_after,
++            module,
++            validator.resources(),
++        )?;
++    }
++    reader.finish()?;
++    value_stack_total_slots(validator.len_locals(), slots.max_stack())
++}
++
++/// Adds the locals (including parameters) to an operand-stack depth.
++pub fn value_stack_total_slots(num_locals: u32, max_stack: usize) -> WasmResult<u32> {
++    u32::try_from(u64::from(num_locals) + max_stack as u64).map_err(|_| {
++        crate::WasmError::InvalidWebAssembly {
++            message: "too many locals and operand stack values".to_owned(),
++            offset: 0,
++        }
++    })
++}
+diff --git a/crates/environ/src/lib.rs b/crates/environ/src/lib.rs
+index 2be10ed..2a2c8af 100644
+--- a/crates/environ/src/lib.rs
++++ b/crates/environ/src/lib.rs
+@@ -22,6 +22,7 @@ pub mod prelude;
+ 
+ mod address_map;
+ mod frame_table;
++mod genvm;
+ #[macro_use]
+ mod builtin;
+ pub mod bytes;
+@@ -53,6 +54,7 @@ pub use crate::builtin::*;
+ pub use crate::demangling::*;
+ pub use crate::frame_table::*;
+ pub use crate::gc::*;
++pub use crate::genvm::*;
+ pub use crate::hostcall::*;
+ pub use crate::key::*;
+ pub use crate::module::*;
+diff --git a/winch/codegen/src/codegen/mod.rs b/winch/codegen/src/codegen/mod.rs
+index 4d52a80..5418df3 100644
+--- a/winch/codegen/src/codegen/mod.rs
++++ b/winch/codegen/src/codegen/mod.rs
+@@ -22,7 +22,9 @@ use wasmparser::{
+     BinaryReader, FuncValidator, MemArg, Operator, OperatorsReader, ValidatorResources,
+     VisitOperator, VisitSimdOperator,
+ };
+-use wasmtime_cranelift::{TRAP_BAD_SIGNATURE, TRAP_HEAP_MISALIGNED, TRAP_TABLE_OUT_OF_BOUNDS};
++use wasmtime_cranelift::{
++    TRAP_BAD_SIGNATURE, TRAP_HEAP_MISALIGNED, TRAP_NONDET_INSTRUCTION, TRAP_TABLE_OUT_OF_BOUNDS,
++};
+ use wasmtime_environ::{
+     DataIndex, ElemIndex, FUNCREF_INIT_BIT, FUNCREF_MASK, GlobalIndex, IndexType, MemoryIndex,
+     MemoryKind, MemoryTunables, PtrSize, TableIndex, Tunables, TypeIndex, WasmHeapType,
+@@ -247,12 +249,88 @@ where
+         body: BinaryReader<'a>,
+         validator: &mut FuncValidator<ValidatorResources>,
+     ) -> Result<()> {
+-        self.emit_body(body, validator)
+-            .and_then(|_| self.emit_end())?;
++        // Single-pass emission needs the slot count before the body, so it
++        // comes from a separate validating pre-pass.
++        let value_stack_slots = wasmtime_environ::function_value_stack_slots(
++            &self.env.translation.module,
++            validator.clone(),
++            body.clone(),
++            self.sig.results.len(),
++            self.tunables.floats_enabled,
++        )?;
++        self.emit_body(body, validator, value_stack_slots)
++            .and_then(|_| self.emit_end(value_stack_slots))?;
++
++        Ok(())
++    }
++
++    /// Charges this call against the semantic stack limits, trapping with
++    /// `STACK_OVERFLOW` when either is exhausted.
++    fn emit_semantic_stack_entry(&mut self, value_stack_slots: u32) -> Result<()> {
++        self.emit_semantic_stack_update(value_stack_slots, true)
++    }
+ 
++    /// Gives back what [`Self::emit_semantic_stack_entry`] charged; every
++    /// normal return passes through here.
++    fn emit_semantic_stack_exit(&mut self, value_stack_slots: u32) -> Result<()> {
++        self.emit_semantic_stack_update(value_stack_slots, false)
++    }
++
++    fn emit_semantic_stack_update(&mut self, value_stack_slots: u32, entry: bool) -> Result<()> {
++        let ptr = &self.env.vmoffsets.ptr;
++        let store_context_offset = u32::from(ptr.vmcontext_store_context());
++        let limits = [
++            (
++                u32::from(ptr.vm_store_context().call_stack_limit_reverse()),
++                1,
++            ),
++            (
++                u32::from(ptr.vm_store_context().value_stack_limit_reverse()),
++                value_stack_slots,
++            ),
++        ];
++
++        let store_context = self.context.any_gpr(self.masm)?;
++        let remaining = self.context.any_gpr(self.masm)?;
++        self.masm.load_ptr(
++            self.masm.address_at_vmctx(store_context_offset)?,
++            writable!(store_context),
++        )?;
++        for (offset, charge) in limits {
++            // Bit-preserving: the operations below are all 32 bits wide.
++            let charge = RegImm::i32(charge as i32);
++            let addr = self.masm.address_at_reg(store_context, offset)?;
++            self.masm
++                .load(addr, writable!(remaining), OperandSize::S32)?;
++            if entry {
++                self.masm.cmp(remaining, charge, OperandSize::S32)?;
++                self.masm
++                    .trapif(IntCmpKind::LtU, TrapCode::STACK_OVERFLOW)?;
++                self.masm
++                    .sub(writable!(remaining), remaining, charge, OperandSize::S32)?;
++            } else {
++                self.masm
++                    .add(writable!(remaining), remaining, charge, OperandSize::S32)?;
++            }
++            self.masm.store(remaining.into(), addr, OperandSize::S32)?;
++        }
++        self.context.free_reg(remaining);
++        self.context.free_reg(store_context);
+         Ok(())
+     }
+ 
++    /// Traps with `NondetInstruction` on float operators that deterministic
++    /// mode forbids, mirroring the Cranelift translator.
++    fn maybe_trap_nondet_op(&mut self, op: &Operator) -> Result<bool> {
++        if self.tunables.floats_enabled || !wasmtime_environ::is_nondet_float_op(op) {
++            return Ok(false);
++        }
++        self.masm.trap(TRAP_NONDET_INSTRUCTION)?;
++        self.context.reachable = false;
++        self.control_frames[0].set_as_target();
++        Ok(true)
++    }
++
+     /// Pops a control frame from the control frame stack.
+     pub fn pop_control_frame(&mut self) -> Result<ControlStackFrame> {
+         self.control_frames
+@@ -317,7 +395,10 @@ where
+         &mut self,
+         body: BinaryReader<'a>,
+         validator: &mut FuncValidator<ValidatorResources>,
++        value_stack_slots: u32,
+     ) -> Result<()> {
++        self.emit_semantic_stack_entry(value_stack_slots)?;
++
+         self.maybe_emit_fuel_check()?;
+ 
+         self.maybe_emit_epoch_check()?;
+@@ -363,6 +444,10 @@ where
+                         check_impl_limits(&op)?;
+                         if self.1.visit(&op) {
+                             self.1.before_visit_op(&op, self.2)?;
++                            if self.1.trap_nondet_op(&op)? {
++                                self.1.after_visit_op()?;
++                                return Ok(());
++                            }
+                             let res = self.1.$visit($($($arg),*)?)?;
+                             self.1.after_visit_op()?;
+                             Ok(res)
+@@ -410,6 +495,9 @@ where
+             ///   visited in order to keep the control stack frames balanced and
+             ///   to determine if the reachability state must be restored.
+             fn visit(&self, op: &Operator) -> bool;
++
++            /// Traps instead of visiting an operator that deterministic mode forbids.
++            fn trap_nondet_op(&mut self, operator: &Operator) -> Result<bool>;
+         }
+ 
+         impl<'a, 'translation, 'data, M: MacroAssembler> VisitorHooks
+@@ -419,6 +507,10 @@ where
+                 self.context.reachable || visit_op_when_unreachable(op)
+             }
+ 
++            fn trap_nondet_op(&mut self, operator: &Operator) -> Result<bool> {
++                self.maybe_trap_nondet_op(operator)
++            }
++
+             fn before_visit_op(&mut self, operator: &Operator, offset: usize) -> Result<()> {
+                 // Handle source location mapping.
+                 self.source_location_before_visit_op(offset)?;
+@@ -516,13 +608,14 @@ where
+     }
+ 
+     /// Emit the usual function end instruction sequence.
+-    fn emit_end(&mut self) -> Result<()> {
++    fn emit_end(&mut self, value_stack_slots: u32) -> Result<()> {
+         // The implicit body block is treated a normal block (it pushes results
+         // to the stack); so when reaching the end, we pop them taking as
+         // reference the current function's signature.
+         let base = SPOffset::from_u32(self.context.frame.locals_size);
+         self.masm.start_source_loc(Default::default())?;
+         if self.context.reachable {
++            self.emit_semantic_stack_exit(value_stack_slots)?;
+             ControlStackFrame::pop_abi_results_impl(
+                 &mut self.sig.results,
+                 &mut self.context,
+@@ -2165,7 +2258,7 @@ where
+     /// Emits a series of instructions that load the `fuel_consumed` field from
+     /// `VMStoreContext`.
+     fn emit_load_fuel_consumed(&mut self, fuel_reg: Reg) -> Result<()> {
+-        let store_context_offset = self.env.vmoffsets.ptr.vmctx_store_context();
++        let store_context_offset = self.env.vmoffsets.ptr.vmcontext_store_context();
+         let fuel_offset = self.env.vmoffsets.ptr.vm_store_context().fuel_consumed();
+         self.masm.load_ptr(
+             self.masm
+@@ -2244,7 +2337,7 @@ where
+         epoch_counter_reg: Reg,
+     ) -> Result<()> {
+         let epoch_ptr_offset = self.env.vmoffsets.ptr.vmctx_epoch_ptr();
+-        let store_context_offset = self.env.vmoffsets.ptr.vmctx_store_context();
++        let store_context_offset = self.env.vmoffsets.ptr.vmcontext_store_context();
+         let epoch_deadline_offset = self.env.vmoffsets.ptr.vm_store_context().epoch_deadline();
+ 
+         // Load the current epoch value into `epoch_counter_var`.
+@@ -2285,7 +2378,7 @@ where
+             return Ok(());
+         }
+ 
+-        let store_context_offset = self.env.vmoffsets.ptr.vmctx_store_context();
++        let store_context_offset = self.env.vmoffsets.ptr.vmcontext_store_context();
+         let fuel_offset = self.env.vmoffsets.ptr.vm_store_context().fuel_consumed();
+         let limits_reg = self.context.any_gpr(self.masm)?;
+ 

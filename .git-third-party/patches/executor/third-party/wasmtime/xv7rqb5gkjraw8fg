@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kp2pml30 <kp2pml30@gmail.com>
+Date: Tue, 8 Dec 2026 23:06:53 +0900
+Subject: [PATCH] =?UTF-8?q?chore(wasm):=20expect=20tail=20calls=20under=20?=
+ =?UTF-8?q?winch=20in=20wasmtime=20tests=20=E2=9C=85?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Winch compiles tail calls now, so the wast runner, the defaults and module
+tests and the fuzz config stop treating them as unsupported there, as
+upstream c46ba021 does.
+---
+ crates/fuzzing/src/generators/config.rs |  1 -
+ crates/test-util/src/wast.rs            |  1 -
+ tests/all/defaults.rs                   | 20 ++++++++++++++++++--
+ tests/all/module.rs                     |  9 ++++-----
+ tests/all/traps.rs                      |  6 +++---
+ 5 files changed, 25 insertions(+), 12 deletions(-)
+
+diff --git a/crates/fuzzing/src/generators/config.rs b/crates/fuzzing/src/generators/config.rs
+index be4bbeb..72c79f5 100644
+--- a/crates/fuzzing/src/generators/config.rs
++++ b/crates/fuzzing/src/generators/config.rs
+@@ -686,7 +686,6 @@ impl WasmtimeConfig {
+                 // module that wasm-smith generates.
+                 config.config.relaxed_simd_enabled = false;
+                 config.config.gc_enabled = false;
+-                config.config.tail_call_enabled = false;
+                 config.config.reference_types_enabled = false;
+                 config.config.exceptions_enabled = false;
+                 config.function_references_enabled = false;
+diff --git a/crates/test-util/src/wast.rs b/crates/test-util/src/wast.rs
+index b6ec104..2813c64 100644
+--- a/crates/test-util/src/wast.rs
++++ b/crates/test-util/src/wast.rs
+@@ -451,7 +451,6 @@ impl Compiler {
+ 
+             Compiler::Winch => {
+                 if config.gc()
+-                    || config.tail_call()
+                     || config.function_references()
+                     || config.relaxed_simd()
+                     || config.gc_types()
+diff --git a/tests/all/defaults.rs b/tests/all/defaults.rs
+index 28b34c4..e76f341 100644
+--- a/tests/all/defaults.rs
++++ b/tests/all/defaults.rs
+@@ -34,14 +34,30 @@ fn test_tail_call_default() -> Result<()> {
+         ),
+         (
+             line!(),
+-            false,
++            true,
+             Config::new().strategy(Strategy::Winch).target("x86_64")?,
+         ),
+         (
+             line!(),
+-            false,
++            true,
+             Config::new().strategy(Strategy::Winch).target("aarch64")?,
+         ),
++        (
++            line!(),
++            false,
++            Config::new()
++                .strategy(Strategy::Winch)
++                .wasm_tail_call(false)
++                .target("x86_64")?,
++        ),
++        (
++            line!(),
++            false,
++            Config::new()
++                .strategy(Strategy::Winch)
++                .wasm_tail_call(false)
++                .target("aarch64")?,
++        ),
+         (
+             line!(),
+             false,
+diff --git a/tests/all/module.rs b/tests/all/module.rs
+index b1c9578..755a4ac 100644
+--- a/tests/all/module.rs
++++ b/tests/all/module.rs
+@@ -312,13 +312,12 @@ fn tail_call_defaults() -> Result<()> {
+         wasm_with_tail_calls,
+     )?;
+ 
+-    if cfg!(target_arch = "x86_64") {
+-        // off by default for winch
+-        let err = Module::new(
++    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
++        // on by default for Winch on its supported targets
++        Module::new(
+             &Engine::new(Config::new().strategy(Strategy::Winch))?,
+             wasm_with_tail_calls,
+-        );
+-        assert!(err.is_err());
++        )?;
+     }
+     Ok(())
+ }
+diff --git a/tests/all/traps.rs b/tests/all/traps.rs
+index b80bfa7..14dd27e 100644
+--- a/tests/all/traps.rs
++++ b/tests/all/traps.rs
+@@ -1767,9 +1767,9 @@ fn return_call_indirect_to_imported_function(config: &mut Config) -> Result<()>
+     Ok(())
+ }
+ 
+-#[test]
+-fn return_call_to_aborting_wasm_function_with_stack_adjustments() -> Result<()> {
+-    let engine = Engine::default();
++#[wasmtime_test(wasm_features(tail_call))]
++fn return_call_to_aborting_wasm_function_with_stack_adjustments(config: &mut Config) -> Result<()> {
++    let engine = Engine::new(config)?;
+     let module = Module::new(
+         &engine,
+         r#"
