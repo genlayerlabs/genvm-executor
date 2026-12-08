@@ -74,7 +74,6 @@ let
 
       genlayer-embeddings = {
         hash = "sha256-uYV3BiTGWuPGC8xDI24OiV2Qq3rzaKDZlpyOK/hG2lk=";
-        supersedes = "hqpree1t3470fnac2aeee1y5c2205k22bgk1p98sg8m3s1ndmxbg";
 
         depends = [
           models.all-MiniLM-L6-v2
