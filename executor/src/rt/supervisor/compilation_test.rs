@@ -98,14 +98,20 @@ async fn compile(
     is_det: bool,
 ) -> wasmtime::Result<wasmtime::Module> {
     supervisor
-        .compile_wasm(bytes::Bytes::from_static(wasm), MODULE_PATH, is_det)
+        .compile_wasm(
+            bytes::Bytes::from_static(wasm),
+            MODULE_PATH,
+            is_det,
+            Backend::Cranelift,
+        )
         .await
 }
 
-async fn get_module(
+async fn get_backend_module(
     supervisor: &Supervisor,
     runner: symbol_table::GlobalSymbol,
     is_det: bool,
+    backend: Backend,
 ) -> sync::DArc<wasmtime::Module> {
     supervisor
         .get_wasm_module(
@@ -113,9 +119,18 @@ async fn get_module(
             runner,
             MODULE_PATH,
             is_det,
+            backend,
         )
         .await
         .unwrap()
+}
+
+async fn get_module(
+    supervisor: &Supervisor,
+    runner: symbol_table::GlobalSymbol,
+    is_det: bool,
+) -> sync::DArc<wasmtime::Module> {
+    get_backend_module(supervisor, runner, is_det, Backend::Cranelift).await
 }
 
 fn assert_validation_error(error: wasmtime::Error) {
@@ -259,6 +274,36 @@ async fn corrupt_precompiled_module_recompiles_only_its_mode() {
     fixture.shutdown().await;
 }
 
+#[tokio::test]
+async fn winch_modules_skip_precompiled_and_are_cached_apart() {
+    let (registry, runner) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    let winch_engines = supervisor.winch_engines.as_ref().unwrap();
+    precompile(supervisor, runner, true);
+    let hits = || module_metric(supervisor, true, "precompile_hits");
+    let compiled = || module_metric(supervisor, true, "compiled_modules");
+
+    let winch = get_backend_module(supervisor, runner, true, Backend::Winch).await;
+    assert!(wasmtime::Engine::same(winch.engine(), &winch_engines.det));
+    assert_eq!((hits(), compiled()), (0, 1));
+
+    let cranelift = get_module(supervisor, runner, true).await;
+    assert!(wasmtime::Engine::same(
+        cranelift.engine(),
+        &supervisor.engines.det
+    ));
+    assert_eq!((hits(), compiled()), (1, 1));
+
+    let winch_again = get_backend_module(supervisor, runner, true, Backend::Winch).await;
+    assert!(wasmtime::Engine::same(
+        winch_again.engine(),
+        &winch_engines.det
+    ));
+    assert_eq!((hits(), compiled()), (1, 1));
+    fixture.shutdown().await;
+}
+
 // -- user wasm: shape caps and compile charge --
 
 /// One `() -> ()` function whose code section payload is 4 bytes
@@ -301,12 +346,15 @@ async fn load_with(
     is_det: bool,
     limiter: &rt::memlimiter::Limiter,
 ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
+    // A VM with user wasm runs on Winch, the caps and the charge are the same
+    // on both backends
     supervisor
         .instantiable_module(
             bytes::Bytes::from_static(wasm),
             runner,
             MODULE_PATH,
             is_det,
+            Backend::Winch,
             limiter,
         )
         .await

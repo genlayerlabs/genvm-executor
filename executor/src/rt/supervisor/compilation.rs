@@ -47,15 +47,16 @@ impl super::Supervisor {
         wasm: bytes::Bytes,
         debug_path: &str,
         is_det: bool,
+        backend: super::Backend,
     ) -> wasmtime::Result<wasmtime::Module> {
-        log_debug!(path = debug_path, is_det = is_det; "compilation");
+        log_debug!(path = debug_path, is_det = is_det, backend = backend.as_str(); "compilation");
         let metrics = self
             .shared_data
             .gep(move |x| x.metrics.supervisor.get(is_det));
         metrics.compiled_modules.increment();
         let _tok = stats::tracker::Time::new(metrics.gep(|x| &x.compilation_time));
 
-        let engine = self.engines.get(is_det).clone();
+        let engine = self.engines_for(backend).get(is_det).clone();
         let debug_path = debug_path.to_owned();
         run_blocking(move || Self::compile_blocking(&engine, &wasm, &debug_path, is_det)).await
     }
@@ -142,31 +143,37 @@ impl super::Supervisor {
         Ok(Some(module))
     }
 
-    /// The module for `path` of `current` in the given mode: cached, precompiled
-    /// or compiled from `contents`, in this order
+    /// The module for `path` of `current` in the given mode and backend: cached,
+    /// precompiled or compiled from `contents`, in this order. Precompiled
+    /// artifacts are Cranelift code, so a Winch module is always compiled
     pub(crate) async fn get_wasm_module(
         &self,
         contents: bytes::Bytes,
         current: symbol_table::GlobalSymbol,
         path: &str,
         is_det: bool,
+        backend: super::Backend,
     ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
         let wasm_key = symbol_table::GlobalSymbol::from(format!("{current}:{path}"));
+        let cache = match backend {
+            super::Backend::Cranelift => &self.wasm_mod_cache.wasm_modules_cache,
+            super::Backend::Winch => &self.wasm_mod_cache.winch_modules_cache,
+        };
 
-        let module = self
-            .wasm_mod_cache
-            .wasm_modules_cache
+        let module = cache
             .get(is_det)
             .get_or_create(wasm_key, || async {
-                match self.load_precompiled(current, path, is_det).await {
-                    Ok(Some(loaded)) => return Ok(loaded),
-                    Ok(None) => {}
-                    Err(e) => {
-                        log_error!(@operator, path:? = path, is_det = is_det, error:ah = e; "failed to load precompiled wasm module, recompiling");
+                if backend == super::Backend::Cranelift {
+                    match self.load_precompiled(current, path, is_det).await {
+                        Ok(Some(loaded)) => return Ok(loaded),
+                        Ok(None) => {}
+                        Err(e) => {
+                            log_error!(@operator, path:? = path, is_det = is_det, error:ah = e; "failed to load precompiled wasm module, recompiling");
+                        }
                     }
                 }
 
-                self.compile_wasm(contents, wasm_key.as_str(), is_det)
+                self.compile_wasm(contents, wasm_key.as_str(), is_det, backend)
                     .await
                     .with_context(|| {
                         format!(
@@ -195,6 +202,7 @@ impl super::Supervisor {
         current: symbol_table::GlobalSymbol,
         path: &str,
         is_det: bool,
+        backend: super::Backend,
         limiter: &rt::memlimiter::Limiter,
     ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
         if !self.is_registry_runner(current) {
@@ -215,6 +223,35 @@ impl super::Supervisor {
                 );
             }
         }
-        self.get_wasm_module(contents, current, path, is_det).await
+        self.get_wasm_module(contents, current, path, is_det, backend)
+            .await
+    }
+
+    pub(crate) fn engines_for(&self, backend: super::Backend) -> &rt::DetNondet<wasmtime::Engine> {
+        match (backend, &self.winch_engines) {
+            (super::Backend::Cranelift, _) => &self.engines,
+            (super::Backend::Winch, Some(winch_engines)) => winch_engines,
+            (super::Backend::Winch, None) => {
+                unreachable!("Winch is chosen only when its engines exist")
+            }
+        }
+    }
+
+    /// The backend of a VM that instantiates `linear`: Cranelift when every
+    /// module belongs to a registry runner, which `genvm precompile` covers, and
+    /// Winch, whose compile time is linear in the module, as soon as one does
+    /// not. Execution results never depend on it
+    pub(super) fn backend_for(&self, linear: &super::actions::LinearActions) -> super::Backend {
+        if self.winch_engines.is_none() {
+            return super::Backend::Cranelift;
+        }
+        if self.force_winch
+            || linear
+                .wasm_files()
+                .any(|wasm| !self.is_registry_runner(wasm.runner.runner_id()))
+        {
+            return super::Backend::Winch;
+        }
+        super::Backend::Cranelift
     }
 }

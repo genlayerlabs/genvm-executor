@@ -25,6 +25,8 @@ wasmparser.opt-level = 2
 wasmtime.opt-level = 2
 wasmtime-environ.opt-level = 2
 wasmtime-internal-cranelift.opt-level = 2
+wasmtime-internal-winch.opt-level = 2
+winch-codegen.opt-level = 2
 
 [profile.dev]
 incremental = false
@@ -81,11 +83,17 @@ name = "fuzz-runners-parse-structured"
 path = "fuzz/runners-parse-structured.rs"
 required-features = ["fuzzing"]
 
+[[example]]
+name = "fuzz-winch-differential"
+path = "fuzz/winch-differential.rs"
+required-features = ["fuzzing"]
+
 [dependencies.wasmtime]
 default-features = false
 features = [
     "anyhow",
     "cranelift",
+    "winch",
     "std",
     "parallel-compilation",
     "cache",
@@ -166,6 +174,7 @@ tracing = "0.1.41"
 [dev-dependencies]
 afl = { version = "0.15.18", features = ["no_cfg_fuzzing"] }
 anyhow = { version = "1.0.97", default-features = false }
+arbitrary = "1.5.0"
 genvm-common = { path = "crates/common" }
 genvm-fuzzing = { path = "../../../crates/fuzzing" }
 genvm-stored-zip = { path = "crates/stored-zip", features = ["write"] }
@@ -178,6 +187,11 @@ tokio = { version = "1.54.0", features = [
     "macros",
     "rt",
 ], default-features = false }
+wasm-smith = { path = "third-party/wasm-tools/crates/wasm-smith" }
+wasmtime = { path = "third-party/wasmtime/crates/wasmtime", default-features = false, features = [
+    "async",
+] }
+wat = { path = "third-party/wasm-tools/crates/wat", default-features = false }
 
 [dependencies.mutatis]
 default-features = false

@@ -99,9 +99,19 @@ pub struct Args {
     module_llm: Option<String>,
     #[clap(long, help = "override web module address from config")]
     module_web: Option<String>,
+    #[clap(
+        long,
+        default_value_t = false,
+        help = "run every wasm VM on Winch, registry runners included; needs a debug mode"
+    )]
+    force_winch: bool,
 }
 
 pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
+    anyhow::ensure!(
+        !args.force_winch || args.debug_mode != genvm_common::DebugMode::Disabled,
+        "--force-winch needs a debug mode"
+    );
     let forks = if args.forks.is_empty() {
         genvm::runners::cache::Forks::new()
     } else {
@@ -411,6 +421,7 @@ pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
             memory_limit: execution_data.nested.as_ref().map(|n| n.memory_limit),
             can_write_storage,
             forks,
+            force_winch: args.force_winch,
         },
         host_data,
         shared_data,

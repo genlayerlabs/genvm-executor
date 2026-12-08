@@ -13,28 +13,18 @@ mod linearize;
 mod resolve;
 mod run;
 
+pub(super) use linearize::LinearActions;
 pub(crate) use resolve::resolve_runner_id;
 use resolve::{Resolved, ResolvedKind};
 
+/// Applies init actions in two steps: [`Ctx::linearize`] loads every runner
+/// they reach without running wasm, then [`Ctx::run`] instantiates the modules
 pub struct Ctx<'a, 'b> {
     pub env: runners::actions::Env,
     pub visited: HashSet<symbol_table::GlobalSymbol>,
     pub topmost_runner_id: runners::Id,
     pub supervisor: &'a rt::supervisor::Supervisor,
     pub vm: &'b mut rt::vm::VMBase,
-}
-
-impl Ctx<'_, '_> {
-    /// Applies `action` of the already loaded `runner`: loads every runner it
-    /// reaches before running any wasm
-    pub async fn apply(
-        &mut self,
-        action: &runners::InitAction,
-        runner: runners::cache::ArchivePin,
-    ) -> anyhow::Result<wasmtime::Instance> {
-        let linear = self.linearize(action, runner).await?;
-        self.run(linear).await
-    }
 }
 
 /// Validates a `Sandbox`/`RunNondet` `custom_runners` grant list against the

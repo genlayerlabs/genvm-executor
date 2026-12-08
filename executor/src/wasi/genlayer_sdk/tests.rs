@@ -1193,6 +1193,7 @@ impl EmissionTestContext {
                 multi_host: host::MultiHost::new(vec![host], Vec::new()),
                 record_actions: Vec::new(),
                 forks,
+                force_winch: false,
             },
         )
         .unwrap();

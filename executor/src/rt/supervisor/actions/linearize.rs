@@ -14,8 +14,8 @@ use super::{load_action, Ctx};
 type Contexts = Arc<VecDeque<String>>;
 
 /// A wasm file inside an already loaded runner
-pub(super) struct WasmFile {
-    pub(super) runner: runners::cache::ArchivePin,
+pub(in crate::rt::supervisor) struct WasmFile {
+    pub(in crate::rt::supervisor) runner: runners::cache::ArchivePin,
     pub(super) path: Arc<str>,
 }
 
@@ -40,9 +40,22 @@ pub(super) struct WithContexts<T> {
 
 /// Init actions in application order, with every runner they need already
 /// loaded
-pub(super) struct LinearActions {
+pub(in crate::rt::supervisor) struct LinearActions {
     pub(super) nodes: Vec<WithContexts<LinearActionNode>>,
     pub(super) start: WithContexts<WasmFile>,
+}
+
+impl LinearActions {
+    /// Every module the VM instantiates, in order
+    pub(in crate::rt::supervisor) fn wasm_files(&self) -> impl Iterator<Item = &WasmFile> {
+        self.nodes
+            .iter()
+            .filter_map(|node| match &node.item {
+                LinearActionNode::LinkWasm(wasm) => Some(wasm),
+                _ => None,
+            })
+            .chain(std::iter::once(&self.start.item))
+    }
 }
 
 pub(super) fn next_action_context(
@@ -107,7 +120,7 @@ impl Ctx<'_, '_> {
     /// Loads every runner `action` reaches and flattens it up to its
     /// `StartWasm`. Runs no wasm, so a runner that fails to load is reported
     /// before any `_initialize` executes
-    pub(super) async fn linearize(
+    pub(in crate::rt::supervisor) async fn linearize(
         &mut self,
         action: &runners::InitAction,
         mut runner: runners::cache::ArchivePin,
@@ -253,3 +266,7 @@ impl Ctx<'_, '_> {
         .into())
     }
 }
+
+#[cfg(test)]
+#[path = "linearize_test.rs"]
+mod tests;

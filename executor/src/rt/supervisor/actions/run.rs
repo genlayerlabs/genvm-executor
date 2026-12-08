@@ -65,6 +65,7 @@ impl Ctx<'_, '_> {
                 wasm.runner.runner_id(),
                 path,
                 self.vm.config_copy.permissions.deterministic,
+                self.vm.backend,
                 &limiter,
             )
             .await
@@ -156,7 +157,7 @@ impl Ctx<'_, '_> {
     }
 
     /// Applies `nodes` in order; linked modules run with `gl_call` forbidden
-    pub(super) async fn run(
+    pub(in crate::rt::supervisor) async fn run(
         &mut self,
         LinearActions { nodes, start }: LinearActions,
     ) -> anyhow::Result<wasmtime::Instance> {

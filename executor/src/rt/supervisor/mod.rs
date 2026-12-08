@@ -67,6 +67,25 @@ impl BalanceCache {
 struct WasmModuleCache {
     cache_dir: Option<std::path::PathBuf>,
     wasm_modules_cache: DetNondet<sync::CacheMap<wasmtime::Module>>,
+    /// Winch modules of the same keys; a store accepts modules of its own engine only
+    winch_modules_cache: DetNondet<sync::CacheMap<wasmtime::Module>>,
+}
+
+/// The compiler of every module one VM instantiates: a store holds modules of
+/// one engine only, and the two backends' calling conventions do not mix
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Backend {
+    Cranelift,
+    Winch,
+}
+
+impl Backend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Backend::Cranelift => "cranelift",
+            Backend::Winch => "winch",
+        }
+    }
 }
 
 pub struct NonDetVMTask {
@@ -122,6 +141,8 @@ pub struct Ctor {
     pub multi_host: host::MultiHost,
     pub record_actions: Vec<String>,
     pub forks: runners::cache::Forks,
+    /// Runs every VM on Winch, registry runners included; debug mode only
+    pub force_winch: bool,
 }
 
 #[derive(Clone, Debug, genlayer_calldata::Encode)]
@@ -187,6 +208,10 @@ pub struct Supervisor {
     custom_runners: runners::cache::WeakCache,
 
     pub(crate) engines: rt::DetNondet<wasmtime::Engine>,
+    /// `None` when Winch engines could not be created, for example on a host
+    /// that cannot run Winch; every VM then runs on Cranelift
+    pub(crate) winch_engines: Option<rt::DetNondet<wasmtime::Engine>>,
+    pub(crate) force_winch: bool,
     pub(crate) host: Arc<host::MultiHost>,
     pub(crate) action_recorder: ActionRecorder,
 }
@@ -201,11 +226,19 @@ impl Drop for Supervisor {
     }
 }
 
+/// Upper bound on the native stack one value slot takes on either backend.
+/// Winch spills every slot to its frame and a v128 takes 16 bytes
+pub const NATIVE_STACK_BYTES_PER_SLOT: u32 = 32;
+/// Upper bound on the fixed native cost of one wasm frame on either backend;
+/// Winch's is 64 bytes on x86_64
+pub const NATIVE_STACK_BYTES_PER_CALL: u32 = 128;
+
 const fn get_native_stack_size() -> u32 {
     let native_stack_size = 6_u32 << 20;
 
-    let approximation =
-        top_limits::WASM_STACK_VALUE_SLOTS * 8 * 4 + top_limits::WASM_CALL_DEPTH * 64;
+    // The semantic limits must trap before the native guard does
+    let approximation = top_limits::WASM_STACK_VALUE_SLOTS * NATIVE_STACK_BYTES_PER_SLOT
+        + top_limits::WASM_CALL_DEPTH * NATIVE_STACK_BYTES_PER_CALL;
 
     if native_stack_size < approximation {
         panic!("native stack size is smaller than the configured call depth limit");
@@ -217,10 +250,46 @@ const fn get_native_stack_size() -> u32 {
 pub fn create_engines(
     config_base: impl FnOnce(&mut wasmtime::Config) -> anyhow::Result<()>,
 ) -> anyhow::Result<rt::DetNondet<wasmtime::Engine>> {
+    create_engine_pair(config_base, Backend::Cranelift)
+}
+
+/// Whether Winch compiles every module this host's Cranelift does: on x86_64
+/// its SIMD needs AVX and AVX2, and on aarch64 it lacks part of SIMD
+fn host_runs_winch() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// The engine pair for wasm compiled with Winch, or an error when this host
+/// cannot run it
+pub fn create_winch_engines(
+    config_base: impl FnOnce(&mut wasmtime::Config) -> anyhow::Result<()>,
+) -> anyhow::Result<rt::DetNondet<wasmtime::Engine>> {
+    anyhow::ensure!(host_runs_winch(), "Winch needs x86_64 with AVX and AVX2");
+    create_engine_pair(config_base, Backend::Winch)
+}
+
+fn create_engine_pair(
+    config_base: impl FnOnce(&mut wasmtime::Config) -> anyhow::Result<()>,
+    backend: Backend,
+) -> anyhow::Result<rt::DetNondet<wasmtime::Engine>> {
+    let winch = backend == Backend::Winch;
     let mut base_conf = wasmtime::Config::default();
 
     base_conf
-        .debug_info(true)
+        .strategy(if winch {
+            wasmtime::Strategy::Winch
+        } else {
+            wasmtime::Strategy::Cranelift
+        })
+        // Winch emits no native debug info
+        .debug_info(!winch)
         .wasm_backtrace_details(wasmtime::WasmBacktraceDetails::Disable)
         .consume_fuel(false)
         .cranelift_opt_level(wasmtime::OptLevel::None)
@@ -396,7 +465,7 @@ impl Supervisor {
     pub fn start(config: &config::Config, ctor: Ctor) -> anyhow::Result<Arc<Self>> {
         let my_cache_dir = runners::cache::get_cache_dir(&config.cache_dir).ok();
 
-        let engines = create_engines(|base_conf| {
+        let config_base = |base_conf: &mut wasmtime::Config| {
             match &my_cache_dir {
                 None => {
                     base_conf.cache(None);
@@ -422,8 +491,18 @@ impl Supervisor {
                 }
             }
             Ok(())
-        })
-        .context("creating wasmtime engines")?;
+        };
+        let engines = create_engines(config_base).context("creating wasmtime engines")?;
+        let winch_engines = match create_winch_engines(config_base) {
+            Ok(winch_engines) => Some(winch_engines),
+            Err(e) if ctor.force_winch => {
+                return Err(e.context("Winch is forced but unavailable on this host"));
+            }
+            Err(e) => {
+                log_warn!(@operator, error:ah = e; "Winch is unavailable on this host, every VM runs on Cranelift");
+                None
+            }
+        };
 
         let (sender, receiver) = tokio_mpmc::channel(100);
 
@@ -453,10 +532,13 @@ impl Supervisor {
             wasm_mod_cache: WasmModuleCache {
                 cache_dir: my_cache_dir,
                 wasm_modules_cache: Default::default(),
+                winch_modules_cache: Default::default(),
             },
             custom_runners: runners::cache::WeakCache::new(),
             host: Arc::new(ctor.multi_host),
             engines,
+            winch_engines,
+            force_winch: ctor.force_winch,
             action_recorder: ActionRecorder::new(ctor.record_actions),
         });
 
@@ -510,43 +592,24 @@ pub async fn spawn(
     let engine = zelf.engines.get(vm.conf.permissions.deterministic);
 
     let limiter = vm.limiter.clone();
-    let mut store = wasmtime::Store::new(
-        engine,
-        rt::vm::WasmtimeStoreData {
-            limits: vm.limiter.clone(),
-            genlayer_ctx: wasi::Context::new(vm, limiter).map_err(|(a, b)| rt::SpawnError {
-                error: anyhow::Error::from(a),
-                state: Box::new(rt::SpawnErrorState::Unspawned(b)),
-            })?,
-        },
-        wasmtime::GenVMCtx {
-            // The executor has no cooperative cancellation; the manager kills the
-            // process on timeout. wasmtime still requires this flag, so feed it a
-            // never-set atomic.
-            should_quit: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
-        },
-    );
-
-    store.limiter(|ctx| &mut ctx.limits);
-
-    let mut vm_base = rt::vm::VMBase {
-        store,
-        linker: wasmtime::Linker::new(engine),
-        config_copy,
+    let data = rt::vm::WasmtimeStoreData {
+        limits: vm.limiter.clone(),
+        genlayer_ctx: wasi::Context::new(vm, limiter).map_err(|(a, b)| rt::SpawnError {
+            error: anyhow::Error::from(a),
+            state: Box::new(rt::SpawnErrorState::Unspawned(b)),
+        })?,
     };
 
-    vm_base.linker.allow_unknown_exports(false);
-    vm_base.linker.allow_shadowing(false);
-
-    if let Err(e) = wasi::add_to_linker_sync(
-        &mut vm_base.linker,
-        |host: &mut rt::vm::WasmtimeStoreData| host.genlayer_ctx_mut(),
-    ) {
-        return Err(rt::SpawnError {
-            error: e,
-            state: Box::new(rt::SpawnErrorState::Spawned(Box::new(vm_base))),
-        });
-    }
+    // `apply_contract_actions` may move the VM to Winch before it links anything
+    let mut vm_base = match rt::vm::VMBase::new(engine, data, config_copy, Backend::Cranelift) {
+        Ok(vm_base) => vm_base,
+        Err((error, vm_base)) => {
+            return Err(rt::SpawnError {
+                error,
+                state: Box::new(rt::SpawnErrorState::Spawned(vm_base)),
+            });
+        }
+    };
 
     // Inherit-at-spawn: perform a load action for each custom
     // runner granted to this child, charging its own limiter, *before* its main
@@ -600,27 +663,81 @@ pub async fn apply_contract_actions(
     zelf: &std::sync::Arc<Supervisor>,
     mut vm: rt::vm::VM<()>,
 ) -> std::result::Result<rt::vm::VM<wasmtime::Instance>, rt::SpawnError> {
+    fn spawned(error: anyhow::Error, vm_base: Box<rt::vm::VMBase>) -> rt::SpawnError {
+        rt::SpawnError {
+            error,
+            state: Box::new(rt::SpawnErrorState::Spawned(vm_base)),
+        }
+    }
+
     let limiter = vm.vm_base.store.data_mut().limits.clone();
 
-    let res = apply_contract_actions_inner(zelf, &mut vm, limiter).await;
+    let (topmost_runner_id, actions, arch) =
+        match load_contract_actions(zelf, &mut vm, &limiter).await {
+            Ok(loaded) => loaded,
+            Err(e) => return Err(spawned(e, Box::new(vm.vm_base))),
+        };
 
-    match res {
+    let mut ctx = actions::Ctx {
+        env: runners::Env::new(limiter.clone()),
+        visited: HashSet::from([topmost_runner_id.canonical()]),
+        topmost_runner_id,
+        supervisor: zelf,
+        vm: &mut vm.vm_base,
+    };
+    let linear = match ctx.linearize(&actions, arch).await {
+        Ok(linear) => linear,
+        Err(e) => return Err(spawned(e, Box::new(vm.vm_base))),
+    };
+    let actions::Ctx {
+        env,
+        visited,
+        topmost_runner_id,
+        ..
+    } = ctx;
+
+    let is_det = vm.vm_base.config_copy.permissions.deterministic;
+    let backend = zelf.backend_for(&linear);
+    // The stable line the integration harness greps for, one per VM that runs wasm
+    log_info!(backend = backend.as_str(); "wasm backend");
+    let mut vm_base = if backend == vm.vm_base.backend {
+        vm.vm_base
+    } else {
+        match vm
+            .vm_base
+            .rebind(zelf.engines_for(backend).get(is_det), backend)
+        {
+            Ok(vm_base) => vm_base,
+            Err((e, vm_base)) => return Err(spawned(e, vm_base)),
+        }
+    };
+
+    let mut ctx = actions::Ctx {
+        env,
+        visited,
+        topmost_runner_id,
+        supervisor: zelf,
+        vm: &mut vm_base,
+    };
+    match ctx.run(linear).await {
         Ok(inst) => Ok(rt::vm::VM {
-            vm_base: vm.vm_base,
+            vm_base,
             data: inst,
         }),
-        Err(e) => Err(rt::SpawnError {
-            error: e,
-            state: Box::new(rt::SpawnErrorState::Spawned(Box::new(vm.vm_base))),
-        }),
+        Err(e) => Err(spawned(e, Box::new(vm_base))),
     }
 }
 
-async fn apply_contract_actions_inner(
+/// Checks the contract's major and loads its runner and init actions
+async fn load_contract_actions(
     zelf: &std::sync::Arc<Supervisor>,
     vm: &mut rt::vm::VM<()>,
-    limiter: rt::memlimiter::Limiter,
-) -> anyhow::Result<wasmtime::Instance> {
+    limiter: &rt::memlimiter::Limiter,
+) -> anyhow::Result<(
+    runners::Id,
+    Arc<runners::InitAction>,
+    runners::cache::ArchivePin,
+)> {
     let data = &mut vm.vm_base.store.data_mut().genlayer_ctx.genlayer_sdk.data;
 
     let topmost_runner_id = data.conf.execution.topmost_runner_id.clone();
@@ -651,7 +768,7 @@ async fn apply_contract_actions_inner(
         let det_fingerprint = is_det.then_some(&mut data.det_subvm_hashes);
         actions::load_action(
             zelf,
-            &limiter,
+            limiter,
             loaded,
             det_fingerprint,
             topmost_runner_id.clone().into(),
@@ -665,15 +782,7 @@ async fn apply_contract_actions_inner(
         .await
         .with_context(|| format!("loading init actions for contract {topmost_runner_id}"))?;
 
-    let mut ctx = actions::Ctx {
-        env: runners::Env::new(limiter.clone()),
-        visited: HashSet::from([topmost_runner_id.canonical()]),
-        topmost_runner_id: topmost_runner_id.clone(),
-        supervisor: zelf,
-        vm: &mut vm.vm_base,
-    };
-
-    ctx.apply(&actions, arch).await
+    Ok((topmost_runner_id, actions, arch))
 }
 
 async fn run_single_nondet(
