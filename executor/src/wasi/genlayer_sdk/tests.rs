@@ -1050,7 +1050,7 @@ impl EmissionTestContext {
         )
     }
 
-    fn with_registry(registry: &str, forks: &str) -> Self {
+    pub(crate) fn with_registry(registry: &str, forks: &str) -> Self {
         Self::build(
             u32::MAX,
             100,
@@ -1356,7 +1356,7 @@ impl EmissionTestContext {
         }
     }
 
-    async fn shutdown(self) {
+    pub(crate) async fn shutdown(self) {
         rt::supervisor::await_nondet_vms(&self.context.data.supervisor)
             .await
             .unwrap();

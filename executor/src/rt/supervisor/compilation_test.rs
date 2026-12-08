@@ -1,38 +1,169 @@
 use super::super::*;
 use crate::wasi::genlayer_sdk::tests::EmissionTestContext;
 
-async fn fixture(det_compiler: bool, nondet_compiler: bool) -> EmissionTestContext {
+const EMPTY_WASM: &[u8] = b"\0asm\x01\0\0\0";
+
+/// Declares `() -> (i32, i32)`, valid only with multi-value enabled
+const MULTI_VALUE_WASM: &[u8] = b"\0asm\x01\0\0\0\x01\x06\x01\x60\x00\x02\x7f\x7f";
+
+const MODULE_PATH: &str = "test.wasm";
+
+const LINE_FORK: &str = "genvm/executor/v0.4";
+
+fn engine(configure: impl FnOnce(&mut wasmtime::Config)) -> wasmtime::Engine {
+    let mut config = wasmtime::Config::new();
+    configure(&mut config);
+    wasmtime::Engine::new(&config).unwrap()
+}
+
+async fn fixture_with_engines(engines: DetNondet<wasmtime::Engine>) -> EmissionTestContext {
     let mut fixture = EmissionTestContext::new(u32::MAX, 100);
     await_nondet_vms(&fixture.context.data.supervisor)
         .await
         .unwrap();
-    let engine = |compiler| {
-        let mut config = wasmtime::Config::new();
-        config.enable_compiler(compiler);
-        wasmtime::Engine::new(&config).unwrap()
-    };
     let supervisor = Arc::get_mut(&mut fixture.context.data.supervisor)
         .expect("stopped supervisor has no worker references");
-    supervisor.engines = DetNondet {
-        det: engine(det_compiler),
-        non_det: engine(nondet_compiler),
-    };
+    supervisor.engines = engines;
     fixture
 }
 
-const EMPTY_WASM: &[u8] = b"\0asm\x01\0\0\0";
+async fn fixture(det_compiler: bool, nondet_compiler: bool) -> EmissionTestContext {
+    fixture_with_engines(DetNondet {
+        det: engine(|c| {
+            c.enable_compiler(det_compiler);
+        }),
+        non_det: engine(|c| {
+            c.enable_compiler(nondet_compiler);
+        }),
+    })
+    .await
+}
+
+fn mode_name(is_det: bool) -> &'static str {
+    if is_det {
+        "det"
+    } else {
+        "nondet"
+    }
+}
+
+fn module_metric(supervisor: &Supervisor, is_det: bool, name: &str) -> u64 {
+    let report = serde_json::to_value(&supervisor.shared_data.metrics.supervisor).unwrap();
+    report[mode_name(is_det)][name].as_u64().unwrap()
+}
+
+/// A runner listed in `all.json`, so its precompiled modules are trusted
+fn registered_runner() -> (String, symbol_table::GlobalSymbol) {
+    let hash = Bytes32Hash::from_bytes([7; 32]).to_gvm32();
+    let registry = format!(
+        r#"{{"py-test": {{"latest": "{hash}", "versions": {{"{hash}": {{"forks": "{LINE_FORK}"}}}}}}}}"#
+    );
+    let id = symbol_table::GlobalSymbol::from(format!("py-test:{hash}"));
+    (registry, id)
+}
+
+fn precompile(supervisor: &Supervisor, runner: symbol_table::GlobalSymbol, is_det: bool) {
+    let serialized = supervisor
+        .engines
+        .get(is_det)
+        .precompile_module(EMPTY_WASM)
+        .unwrap();
+    write_precompiled(supervisor, runner, is_det, &serialized);
+}
+
+fn write_precompiled(
+    supervisor: &Supervisor,
+    runner: symbol_table::GlobalSymbol,
+    is_det: bool,
+    contents: &[u8],
+) {
+    let (id, hash) = runners::verify_runner(runner.as_str()).unwrap();
+    let mut path = supervisor
+        .wasm_mod_cache
+        .cache_dir
+        .clone()
+        .unwrap()
+        .join(crate::caching::PRECOMPILE_DIR_NAME);
+    runners::append_runner_subpath(id, hash, &mut path);
+    path.push(crate::caching::path_in_zip_to_hash(MODULE_PATH));
+    path.set_extension(crate::caching::DET_NON_DET_PRECOMPILED_SUFFIX.get(is_det));
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
+}
+
+async fn compile(
+    supervisor: &Supervisor,
+    wasm: &'static [u8],
+    is_det: bool,
+) -> wasmtime::Result<wasmtime::Module> {
+    supervisor
+        .compile_wasm(bytes::Bytes::from_static(wasm), MODULE_PATH, is_det)
+        .await
+}
+
+async fn get_module(
+    supervisor: &Supervisor,
+    runner: symbol_table::GlobalSymbol,
+    is_det: bool,
+) -> sync::DArc<wasmtime::Module> {
+    supervisor
+        .get_wasm_module(
+            bytes::Bytes::from_static(EMPTY_WASM),
+            runner,
+            MODULE_PATH,
+            is_det,
+        )
+        .await
+        .unwrap()
+}
+
+fn assert_validation_error(error: wasmtime::Error) {
+    assert!(
+        matches!(rt::errors::unwrap_vm_errors(error.into()).unwrap(),
+        rt::vm::RunOk::VMError(code, _) if code == public_abi::VmError::invalid_contract().wasm().validating())
+    );
+}
 
 async fn assert_compiler_failure_is_internal(det_compiler: bool, nondet_compiler: bool) {
     let fixture = fixture(det_compiler, nondet_compiler).await;
     let supervisor = &fixture.context.data.supervisor;
-    Supervisor::validate_wasm(&supervisor.engines, EMPTY_WASM).unwrap();
-    let error = supervisor
-        .compile_wasm(bytes::Bytes::from_static(EMPTY_WASM), "test.wasm")
+    let failing_mode = !det_compiler;
+    Supervisor::validate_wasm(supervisor.engines.get(failing_mode), EMPTY_WASM).unwrap();
+    let error = compile(supervisor, EMPTY_WASM, failing_mode)
         .await
         .err()
         .unwrap();
     assert!(format!("{error:#}").contains("compiler"), "{error:#}");
     assert!(rt::errors::unwrap_vm_errors(error.into()).is_err());
+    assert!(
+        compile(supervisor, EMPTY_WASM, !failing_mode).await.is_ok(),
+        "the other mode must not need the broken compiler"
+    );
+}
+
+async fn assert_missing_precompiled_mode_is_compiled(precompiled_is_det: bool) {
+    let (registry, runner) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    precompile(supervisor, runner, precompiled_is_det);
+
+    for is_det in [true, false] {
+        get_module(supervisor, runner, is_det).await;
+        let precompiled = is_det == precompiled_is_det;
+        assert_eq!(
+            module_metric(supervisor, is_det, "precompile_hits"),
+            u64::from(precompiled),
+            "{} precompile hits",
+            mode_name(is_det)
+        );
+        assert_eq!(
+            module_metric(supervisor, is_det, "compiled_modules"),
+            u64::from(!precompiled),
+            "{} compiled modules",
+            mode_name(is_det)
+        );
+    }
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -49,17 +180,80 @@ async fn nondeterministic_compiler_failure_is_internal() {
 async fn invalid_wasm_remains_a_validation_vm_error() {
     let fixture = fixture(true, true).await;
     let supervisor = &fixture.context.data.supervisor;
-    let error = supervisor
-        .compile_wasm(bytes::Bytes::from_static(b"invalid"), "test.wasm")
-        .await
-        .err()
-        .unwrap();
-    assert!(
-        matches!(rt::errors::unwrap_vm_errors(error.into()).unwrap(),
-        rt::vm::RunOk::VMError(code, _) if code == public_abi::VmError::invalid_contract().wasm().validating())
+    for is_det in [true, false] {
+        assert_validation_error(compile(supervisor, b"invalid", is_det).await.err().unwrap());
+        assert!(compile(supervisor, EMPTY_WASM, is_det).await.is_ok());
+    }
+}
+
+#[tokio::test]
+async fn each_mode_validates_against_its_own_engine_features() {
+    let fixture = fixture_with_engines(DetNondet {
+        det: engine(|c| {
+            c.wasm_features(wasmparser::WasmFeatures::MULTI_VALUE, false);
+        }),
+        non_det: engine(|c| {
+            c.wasm_features(wasmparser::WasmFeatures::MULTI_VALUE, true);
+        }),
+    })
+    .await;
+    let supervisor = &fixture.context.data.supervisor;
+
+    assert_validation_error(
+        compile(supervisor, MULTI_VALUE_WASM, true)
+            .await
+            .err()
+            .unwrap(),
     );
-    assert!(supervisor
-        .compile_wasm(bytes::Bytes::from_static(EMPTY_WASM), "test.wasm")
-        .await
-        .is_ok());
+    compile(supervisor, MULTI_VALUE_WASM, false).await.unwrap();
+}
+
+#[tokio::test]
+async fn modules_are_compiled_lazily_and_cached_per_mode() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let runner = symbol_table::GlobalSymbol::from("test:runner");
+    let compiled = |is_det| module_metric(supervisor, is_det, "compiled_modules");
+
+    let det = get_module(supervisor, runner, true).await;
+    assert!(wasmtime::Engine::same(
+        det.engine(),
+        &supervisor.engines.det
+    ));
+    assert_eq!((compiled(true), compiled(false)), (1, 0));
+
+    get_module(supervisor, runner, true).await;
+    assert_eq!((compiled(true), compiled(false)), (1, 0));
+
+    let non_det = get_module(supervisor, runner, false).await;
+    assert!(wasmtime::Engine::same(
+        non_det.engine(),
+        &supervisor.engines.non_det
+    ));
+    assert_eq!((compiled(true), compiled(false)), (1, 1));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_nondet_precompiled_module_compiles_only_nondet() {
+    assert_missing_precompiled_mode_is_compiled(true).await;
+}
+
+#[tokio::test]
+async fn missing_det_precompiled_module_compiles_only_det() {
+    assert_missing_precompiled_mode_is_compiled(false).await;
+}
+
+#[tokio::test]
+async fn corrupt_precompiled_module_recompiles_only_its_mode() {
+    let (registry, runner) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    write_precompiled(supervisor, runner, true, b"not a module");
+    let compiled = |is_det| module_metric(supervisor, is_det, "compiled_modules");
+
+    get_module(supervisor, runner, true).await;
+    assert_eq!((compiled(true), compiled(false)), (1, 0));
+    assert_eq!(module_metric(supervisor, true, "precompile_hits"), 0);
+    fixture.shutdown().await;
 }

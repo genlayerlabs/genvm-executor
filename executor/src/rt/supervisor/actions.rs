@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use crate::int_traits::*;
-use crate::{caching, public_abi, rt, runners, wasi};
+use crate::{public_abi, rt, runners, wasi};
 
 use anyhow::Context as _;
 use genlayer_calldata::elide::{user_format, UserLogStr};
@@ -9,7 +9,6 @@ use genlayer_sdk::abi;
 use genvm_common::internal_constants::{memory_limiter_consts, top_limits};
 use genvm_common::*;
 use rt::errors::ResultExt as _;
-use wiggle::error::Context as _;
 
 pub struct Ctx<'a, 'b> {
     pub env: runners::actions::Env,
@@ -928,111 +927,20 @@ impl Ctx<'_, '_> {
         Ok((id, pin))
     }
 
-    async fn load_modules(
-        &self,
-        current: symbol_table::GlobalSymbol,
-        path: &std::sync::Arc<str>,
-    ) -> anyhow::Result<Option<rt::DetNondet<wasmtime::Module>>> {
-        let Some((id, hash)) = runners::verify_runner(current.as_str()) else {
-            return Ok(None);
-        };
-
-        // `deserialize_file` below trusts the file as native code without looking
-        // at the wasm it was built from, so only ids the precompiler can actually
-        // have written may derive a path here. `precompile` only ever emits
-        // artifacts for runners listed in `all.json`. Every other id must fall
-        // through to a normal compile instead of picking up whatever happens to
-        // sit at that path, notably `custom:<hash>`, which an attacker chooses
-        // via RegisterRunner and which parses as a plain `name:hash` pair.
-        if !self.supervisor.runner_cache.has_in_all(id, hash) {
-            return Ok(None);
-        }
-
-        let special_name = caching::path_in_zip_to_hash(path);
-        let Some(cache_dir) = &self.supervisor.wasm_mod_cache.cache_dir else {
-            return Ok(None);
-        };
-
-        let mut cache_dir = cache_dir.to_owned();
-        cache_dir.push(caching::PRECOMPILE_DIR_NAME);
-        runners::append_runner_subpath(id, hash, &mut cache_dir);
-        cache_dir.push(special_name);
-
-        let det_mod = cache_dir.with_extension(caching::DET_NON_DET_PRECOMPILED_SUFFIX.det);
-
-        if !det_mod.exists() {
-            return Ok(None);
-        }
-
-        cache_dir.set_extension(caching::DET_NON_DET_PRECOMPILED_SUFFIX.non_det);
-        let non_det_mod = cache_dir;
-
-        if !non_det_mod.exists() {
-            return Ok(None);
-        }
-
-        self.supervisor
-            .shared_data
-            .metrics
-            .supervisor
-            .precompile_hits
-            .increment();
-
-        let deserialize = |engine: &wasmtime::Engine, file: std::path::PathBuf| {
-            let engine = engine.clone();
-            super::compilation::run_blocking(move || unsafe {
-                wasmtime::Module::deserialize_file(&engine, &file)
-            })
-        };
-
-        Ok(Some(rt::DetNondet {
-            det: deserialize(&self.supervisor.engines.det, det_mod)
-                .await
-                .with_context(|| format!("deserializing det module {path:?} of {current}"))?,
-            non_det: deserialize(&self.supervisor.engines.non_det, non_det_mod)
-                .await
-                .with_context(|| format!("deserializing non-det module {path:?} of {current}"))?,
-        }))
-    }
-
     async fn link_wasm(
-        &mut self,
+        &self,
         contents: bytes::Bytes,
         current: symbol_table::GlobalSymbol,
-        path: &std::sync::Arc<str>,
-    ) -> anyhow::Result<sync::DArc<rt::DetNondet<wasmtime::Module>>> {
-        let mut wasm_key = String::from(current.as_str());
-        wasm_key.push(':');
-        wasm_key.push_str(path);
-
-        let wasm_key = symbol_table::GlobalSymbol::from(wasm_key);
-
-        let ret_mod = self
-            .supervisor
-            .wasm_mod_cache
-            .wasm_modules_cache
-            .get_or_create(wasm_key, || async {
-                match self.load_modules(current, path).await {
-                    Ok(Some(loaded)) => return Ok(loaded),
-                    Ok(None) => {}
-                    Err(e) => {
-                        log_error!(@operator, path:? = path, error:ah = e; "failed to load precompiled wasm module, recompiling");
-                    }
-                }
-
-                self.supervisor
-                    .compile_wasm(contents.clone(), wasm_key.as_str())
-                    .await
-                    .with_context(|| {
-                        format!(
-                            "compiling wasm {} of {current}",
-                            user_format(format_args!("{path:?}"))
-                        )
-                    })
-            })
-            .await?;
-
-        Ok(ret_mod)
+        path: &str,
+    ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
+        self.supervisor
+            .get_wasm_module(
+                contents,
+                current,
+                path,
+                self.vm.config_copy.permissions.deterministic,
+            )
+            .await
     }
 
     pub async fn apply(
@@ -1150,8 +1058,6 @@ impl Ctx<'_, '_> {
                             )),
                         &contexts
                     );
-                    let module =
-                        module.into_gep(|x| x.get(self.vm.config_copy.permissions.deterministic));
 
                     let instance = {
                         let instance = try_context!(
@@ -1237,9 +1143,6 @@ impl Ctx<'_, '_> {
                             )),
                         &contexts
                     );
-
-                    let module =
-                        module.into_gep(|x| x.get(self.vm.config_copy.permissions.deterministic));
 
                     return Ok(Some(try_context!(
                         self.vm

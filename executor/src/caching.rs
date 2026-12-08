@@ -18,14 +18,9 @@ pub fn get_cache_dir(base_path: &str) -> Result<PathBuf> {
     Ok(base_path.to_owned())
 }
 
-pub struct DetNonDetSuffixes {
-    pub det: &'static str,
-    pub non_det: &'static str,
-}
-
 pub const PRECOMPILE_DIR_NAME: &str = "pc";
 
-pub const DET_NON_DET_PRECOMPILED_SUFFIX: DetNonDetSuffixes = DetNonDetSuffixes {
+pub const DET_NON_DET_PRECOMPILED_SUFFIX: crate::rt::DetNondet<&str> = crate::rt::DetNondet {
     det: "det",
     non_det: "non-det",
 };

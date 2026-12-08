@@ -2,14 +2,15 @@
 #[path = "compilation_test.rs"]
 mod tests;
 
+use genlayer_calldata::elide::user_format;
 use genlayer_sdk::abi;
 use wiggle::error::Context as _;
 
-use crate::rt;
+use crate::{caching, rt, runners};
 use genvm_common::*;
 
 /// Runs CPU-bound or blocking `f` off the async workers, resuming its panic
-pub(super) async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     match tokio::task::spawn_blocking(f).await {
         Ok(result) => result,
         Err(e) => match e.try_into_panic() {
@@ -21,32 +22,17 @@ pub(super) async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send
 }
 
 impl super::Supervisor {
-    fn validate_wasm(
-        engines: &rt::DetNondet<wasmtime::Engine>,
-        wasm: &[u8],
-    ) -> wasmtime::Result<()> {
+    fn validate_wasm(engine: &wasmtime::Engine, wasm: &[u8]) -> wasmtime::Result<()> {
         use wasmparser::*;
 
         let add_features = WasmFeatures::REFERENCE_TYPES.bits() | WasmFeatures::FLOATS.bits();
+        let features = engine.config().get_features().bits() | add_features;
 
-        let det_features = engines.det.config().get_features().bits() | add_features;
-
-        let non_det_features = engines.non_det.config().get_features().bits() | add_features;
-
-        let mut det_validator = wasmparser::Validator::new_with_features(
-            WasmFeatures::from_bits(det_features).expect("invalid deterministic wasm feature bits"),
-        );
-        let mut non_det_validator = wasmparser::Validator::new_with_features(
-            WasmFeatures::from_bits(non_det_features)
-                .expect("invalid non-deterministic wasm feature bits"),
-        );
-        det_validator.validate_all(wasm).with_context(|| {
-            format!(
-                "validating {}",
-                String::from_utf8_lossy(&wasm[..10.min(wasm.len())])
-            )
-        })?;
-        non_det_validator.validate_all(wasm).with_context(|| {
+        wasmparser::Validator::new_with_features(
+            WasmFeatures::from_bits(features).expect("invalid wasm feature bits"),
+        )
+        .validate_all(wasm)
+        .with_context(|| {
             format!(
                 "validating {}",
                 String::from_utf8_lossy(&wasm[..10.min(wasm.len())])
@@ -56,33 +42,31 @@ impl super::Supervisor {
         Ok(())
     }
 
-    pub async fn compile_wasm(
+    async fn compile_wasm(
         &self,
         wasm: bytes::Bytes,
         debug_path: &str,
-    ) -> wasmtime::Result<rt::DetNondet<wasmtime::Module>> {
-        log_debug!(path = debug_path; "compilation");
-        self.shared_data
-            .metrics
-            .supervisor
-            .compiled_modules
-            .increment();
-        let _tok = stats::tracker::Time::new(
-            self.shared_data
-                .gep(|x| &x.metrics.supervisor.compilation_time),
-        );
+        is_det: bool,
+    ) -> wasmtime::Result<wasmtime::Module> {
+        log_debug!(path = debug_path, is_det = is_det; "compilation");
+        let metrics = self
+            .shared_data
+            .gep(move |x| x.metrics.supervisor.get(is_det));
+        metrics.compiled_modules.increment();
+        let _tok = stats::tracker::Time::new(metrics.gep(|x| &x.compilation_time));
 
-        let engines = self.engines.clone();
+        let engine = self.engines.get(is_det).clone();
         let debug_path = debug_path.to_owned();
-        run_blocking(move || Self::compile_blocking(&engines, &wasm, &debug_path)).await
+        run_blocking(move || Self::compile_blocking(&engine, &wasm, &debug_path, is_det)).await
     }
 
     fn compile_blocking(
-        engines: &rt::DetNondet<wasmtime::Engine>,
+        engine: &wasmtime::Engine,
         wasm: &[u8],
         debug_path: &str,
-    ) -> wasmtime::Result<rt::DetNondet<wasmtime::Module>> {
-        if let Err(validate) = Self::validate_wasm(engines, wasm) {
+        is_det: bool,
+    ) -> wasmtime::Result<wasmtime::Module> {
+        if let Err(validate) = Self::validate_wasm(engine, wasm) {
             return Err(rt::errors::Error::wrap(
                 abi::consts::VmError::invalid_contract().wasm().validating(),
                 validate,
@@ -91,25 +75,107 @@ impl super::Supervisor {
         }
 
         let start_time = std::time::Instant::now();
-        let module_det = wasmtime::CodeBuilder::new(&engines.det)
+        let module = wasmtime::CodeBuilder::new(engine)
             .wasm_binary(
                 std::borrow::Cow::Borrowed(wasm),
                 Some(std::path::Path::new(debug_path)),
             )?
             .compile_module()?;
 
-        let module_non_det = wasmtime::CodeBuilder::new(&engines.non_det)
-            .wasm_binary(
-                std::borrow::Cow::Borrowed(wasm),
-                Some(std::path::Path::new(debug_path)),
-            )?
-            .compile_module()?;
+        log_info!(status = "done", is_det = is_det, duration:? = start_time.elapsed(), path = debug_path; "cache compiling");
 
-        log_info!(status = "done", duration:? = start_time.elapsed(), path = debug_path; "cache compiling");
+        Ok(module)
+    }
 
-        Ok(rt::DetNondet {
-            det: module_det,
-            non_det: module_non_det,
-        })
+    /// Deserializes the module that `genvm precompile` wrote for `path` of
+    /// `current` in the given mode, or `None` when there is none
+    async fn load_precompiled(
+        &self,
+        current: symbol_table::GlobalSymbol,
+        path: &str,
+        is_det: bool,
+    ) -> anyhow::Result<Option<wasmtime::Module>> {
+        let Some((id, hash)) = runners::verify_runner(current.as_str()) else {
+            return Ok(None);
+        };
+
+        // `deserialize_file` below trusts the file as native code without looking
+        // at the wasm it was built from, so only ids the precompiler can actually
+        // have written may derive a path here. `precompile` only ever emits
+        // artifacts for runners listed in `all.json`. Every other id must fall
+        // through to a normal compile instead of picking up whatever happens to
+        // sit at that path, notably `custom:<hash>`, which an attacker chooses
+        // via RegisterRunner and which parses as a plain `name:hash` pair.
+        if !self.runner_cache.has_in_all(id, hash) {
+            return Ok(None);
+        }
+
+        let Some(cache_dir) = &self.wasm_mod_cache.cache_dir else {
+            return Ok(None);
+        };
+
+        let mut module_path = cache_dir.join(caching::PRECOMPILE_DIR_NAME);
+        runners::append_runner_subpath(id, hash, &mut module_path);
+        module_path.push(caching::path_in_zip_to_hash(path));
+        module_path.set_extension(caching::DET_NON_DET_PRECOMPILED_SUFFIX.get(is_det));
+
+        if !module_path.exists() {
+            return Ok(None);
+        }
+
+        let engine = self.engines.get(is_det).clone();
+        let file = module_path.clone();
+        let module =
+            run_blocking(move || unsafe { wasmtime::Module::deserialize_file(&engine, &file) })
+                .await
+                .with_context(|| {
+                    format!("deserializing {module_path:?} for {path:?} of {current}")
+                })?;
+
+        self.shared_data
+            .metrics
+            .supervisor
+            .get(is_det)
+            .precompile_hits
+            .increment();
+
+        Ok(Some(module))
+    }
+
+    /// The module for `path` of `current` in the given mode: cached, precompiled
+    /// or compiled from `contents`, in this order
+    pub(crate) async fn get_wasm_module(
+        &self,
+        contents: bytes::Bytes,
+        current: symbol_table::GlobalSymbol,
+        path: &str,
+        is_det: bool,
+    ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
+        let wasm_key = symbol_table::GlobalSymbol::from(format!("{current}:{path}"));
+
+        let module = self
+            .wasm_mod_cache
+            .wasm_modules_cache
+            .get(is_det)
+            .get_or_create(wasm_key, || async {
+                match self.load_precompiled(current, path, is_det).await {
+                    Ok(Some(loaded)) => return Ok(loaded),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log_error!(@operator, path:? = path, is_det = is_det, error:ah = e; "failed to load precompiled wasm module, recompiling");
+                    }
+                }
+
+                self.compile_wasm(contents, wasm_key.as_str(), is_det)
+                    .await
+                    .with_context(|| {
+                        format!(
+                            "compiling wasm {} of {current}",
+                            user_format(format_args!("{path:?}"))
+                        )
+                    })
+            })
+            .await?;
+        Ok(module)
     }
 }

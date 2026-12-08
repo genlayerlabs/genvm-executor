@@ -66,7 +66,7 @@ impl BalanceCache {
 
 struct WasmModuleCache {
     cache_dir: Option<std::path::PathBuf>,
-    wasm_modules_cache: sync::CacheMap<DetNondet<wasmtime::Module>>,
+    wasm_modules_cache: DetNondet<sync::CacheMap<wasmtime::Module>>,
 }
 
 pub struct NonDetVMTask {
@@ -452,7 +452,7 @@ impl Supervisor {
             .context("creating runner cache reader")?,
             wasm_mod_cache: WasmModuleCache {
                 cache_dir: my_cache_dir,
-                wasm_modules_cache: sync::CacheMap::new(),
+                wasm_modules_cache: Default::default(),
             },
             custom_runners: runners::cache::WeakCache::new(),
             host: Arc::new(ctor.multi_host),

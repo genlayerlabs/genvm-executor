@@ -19,15 +19,18 @@ pub struct SpawnError {
 }
 
 #[derive(Default, Debug, serde::Serialize)]
-pub struct Metrics {
+pub struct ModuleMetrics {
     precompile_hits: genvm_common::stats::metric::Count,
     compiled_modules: genvm_common::stats::metric::Count,
     compilation_time: genvm_common::stats::metric::Time,
 }
 
-#[derive(Clone)]
+pub type Metrics = DetNondet<ModuleMetrics>;
+
+#[derive(Default, Debug, serde::Serialize)]
 pub struct DetNondet<T> {
     pub det: T,
+    #[serde(rename = "nondet")]
     pub non_det: T,
 }
 
