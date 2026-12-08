@@ -47,15 +47,16 @@ impl super::Supervisor {
         wasm: bytes::Bytes,
         debug_path: &str,
         is_det: bool,
+        winch: bool,
     ) -> wasmtime::Result<wasmtime::Module> {
-        log_debug!(path = debug_path, is_det = is_det; "compilation");
+        log_debug!(path = debug_path, is_det = is_det, winch = winch; "compilation");
         let metrics = self
             .shared_data
             .gep(move |x| x.metrics.supervisor.get(is_det));
         metrics.compiled_modules.increment();
         let _tok = stats::tracker::Time::new(metrics.gep(|x| &x.compilation_time));
 
-        let engine = self.engines.get(is_det).clone();
+        let engine = self.engines_for(winch).get(is_det).clone();
         let debug_path = debug_path.to_owned();
         run_blocking(move || Self::compile_blocking(&engine, &wasm, &debug_path, is_det)).await
     }
@@ -142,31 +143,40 @@ impl super::Supervisor {
         Ok(Some(module))
     }
 
-    /// The module for `path` of `current` in the given mode: cached, precompiled
-    /// or compiled from `contents`, in this order
+    /// The module for `path` of `current` in the given mode and backend: cached,
+    /// precompiled or compiled from `contents`, in this order. Precompiled
+    /// artifacts are Cranelift code, so a Winch module is always compiled
     pub(crate) async fn get_wasm_module(
         &self,
         contents: bytes::Bytes,
         current: symbol_table::GlobalSymbol,
         path: &str,
         is_det: bool,
+        winch: bool,
     ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
         let wasm_key = symbol_table::GlobalSymbol::from(format!("{current}:{path}"));
+        // `engines_for` falls back to Cranelift without Winch engines
+        let winch = winch && self.winch_engines.is_some();
+        let cache = if winch {
+            &self.wasm_mod_cache.winch_modules_cache
+        } else {
+            &self.wasm_mod_cache.wasm_modules_cache
+        };
 
-        let module = self
-            .wasm_mod_cache
-            .wasm_modules_cache
+        let module = cache
             .get(is_det)
             .get_or_create(wasm_key, || async {
-                match self.load_precompiled(current, path, is_det).await {
-                    Ok(Some(loaded)) => return Ok(loaded),
-                    Ok(None) => {}
-                    Err(e) => {
-                        log_error!(@operator, path:? = path, is_det = is_det, error:ah = e; "failed to load precompiled wasm module, recompiling");
+                if !winch {
+                    match self.load_precompiled(current, path, is_det).await {
+                        Ok(Some(loaded)) => return Ok(loaded),
+                        Ok(None) => {}
+                        Err(e) => {
+                            log_error!(@operator, path:? = path, is_det = is_det, error:ah = e; "failed to load precompiled wasm module, recompiling");
+                        }
                     }
                 }
 
-                self.compile_wasm(contents, wasm_key.as_str(), is_det)
+                self.compile_wasm(contents, wasm_key.as_str(), is_det, winch)
                     .await
                     .with_context(|| {
                         format!(

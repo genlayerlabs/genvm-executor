@@ -1175,6 +1175,7 @@ impl EmissionTestContext {
             cache_dir: root.join("cache").to_string_lossy().into_owned(),
             runners_dir: runners_dir.to_string_lossy().into_owned(),
             registry_dir: registry_dir.to_string_lossy().into_owned(),
+            runtime_compiler: Default::default(),
             base: genvm_common::BaseConfig {
                 threads: 1,
                 blocking_threads: 1,

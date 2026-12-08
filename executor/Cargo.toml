@@ -86,6 +86,7 @@ default-features = false
 features = [
     "anyhow",
     "cranelift",
+    "winch",
     "std",
     "parallel-compilation",
     "cache",
@@ -178,6 +179,10 @@ tokio = { version = "1.54.0", features = [
     "macros",
     "rt",
 ], default-features = false }
+wasmtime = { path = "third-party/wasmtime/crates/wasmtime", default-features = false, features = [
+    "async",
+] }
+wat = { path = "third-party/wasm-tools/crates/wat", default-features = false }
 
 [dependencies.mutatis]
 default-features = false

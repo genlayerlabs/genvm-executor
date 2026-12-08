@@ -92,6 +92,18 @@ pub struct FeesConfig {
     pub event: FeesBucketConfig,
 }
 
+/// Backend for wasm that is not precompiled. Deterministic execution results
+/// do not depend on the choice; non-deterministic NaN payloads may.
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeCompiler {
+    Cranelift,
+    /// Winch for a VM whose only module is a non-registry `StartWasm`, such as
+    /// a wasm contract; Cranelift when Winch cannot compile it
+    #[default]
+    Winch,
+}
+
 #[derive(Deserialize)]
 pub struct Config {
     pub modules: Modules,
@@ -99,6 +111,8 @@ pub struct Config {
     pub cache_dir: String,
     pub runners_dir: String,
     pub registry_dir: String,
+    #[serde(default)]
+    pub runtime_compiler: RuntimeCompiler,
 
     #[serde(flatten)]
     pub base: genvm_common::BaseConfig,

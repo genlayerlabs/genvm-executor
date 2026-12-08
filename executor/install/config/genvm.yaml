@@ -266,3 +266,7 @@ log_disable: genvm::rt::memlimiter
 cache_dir: ${exeDir}/../.cache/
 runners_dir: ${exeDir}/../../../runners/
 registry_dir: ${exeDir}/../data
+
+# Backend for wasm that is not precompiled, cranelift or winch;
+# deterministic results do not depend on it
+runtime_compiler: winch

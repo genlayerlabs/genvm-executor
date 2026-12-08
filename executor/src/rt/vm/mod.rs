@@ -355,9 +355,59 @@ pub struct VMBase {
     pub(super) store: wasmtime::Store<WasmtimeStoreData>,
     pub(super) linker: wasmtime::Linker<WasmtimeStoreData>,
     pub(super) config_copy: wasi::base::Config,
+    /// Whether `store` belongs to a Winch engine, which decides how every
+    /// module this VM links is compiled
+    pub(super) winch: bool,
 }
 
 impl VMBase {
+    /// A VM with the WASI host functions linked and no instances yet
+    pub(super) fn new(
+        engine: &wasmtime::Engine,
+        data: WasmtimeStoreData,
+        config_copy: wasi::base::Config,
+        winch: bool,
+    ) -> Result<Self, (anyhow::Error, Box<Self>)> {
+        let mut store = wasmtime::Store::new(
+            engine,
+            data,
+            wasmtime::GenVMCtx {
+                // The executor has no cooperative cancellation; the manager kills the
+                // process on timeout. wasmtime still requires this flag, so feed it a
+                // never-set atomic.
+                should_quit: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            },
+        );
+
+        store.limiter(|ctx| &mut ctx.limits);
+
+        let mut vm_base = Self {
+            store,
+            linker: wasmtime::Linker::new(engine),
+            config_copy,
+            winch,
+        };
+
+        vm_base.linker.allow_unknown_exports(false);
+        vm_base.linker.allow_shadowing(false);
+
+        match wasi::add_to_linker_sync(&mut vm_base.linker, |host: &mut WasmtimeStoreData| {
+            host.genlayer_ctx_mut()
+        }) {
+            Ok(()) => Ok(vm_base),
+            Err(e) => Err((e, Box::new(vm_base))),
+        }
+    }
+
+    /// Moves the VM onto another engine; only valid before any instance exists
+    pub(super) fn rebind(
+        self,
+        engine: &wasmtime::Engine,
+        winch: bool,
+    ) -> Result<Self, (anyhow::Error, Box<Self>)> {
+        Self::new(engine, self.store.into_data(), self.config_copy, winch)
+    }
+
     pub fn wasm_store_hashes(&mut self) -> rt::errors::WasmStoreHashes {
         rt::errors::WasmStoreHashes(self.store.fingerprint().module_instances)
     }

@@ -939,6 +939,7 @@ impl Ctx<'_, '_> {
                 current,
                 path,
                 self.vm.config_copy.permissions.deterministic,
+                self.vm.winch,
             )
             .await
     }
