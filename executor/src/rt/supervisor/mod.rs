@@ -673,16 +673,7 @@ async fn apply_contract_actions_inner(
         vm: &mut vm.vm_base,
     };
 
-    match ctx
-        .apply(&actions, topmost_runner_id.canonical(), &arch)
-        .await?
-    {
-        Some(inst) => Ok(inst),
-        None => Err(runners::malformed_runner_error(format!(
-            "init actions for contract {topmost_runner_id} have no start instruction"
-        ))
-        .into()),
-    }
+    ctx.apply(&actions, arch).await
 }
 
 async fn run_single_nondet(

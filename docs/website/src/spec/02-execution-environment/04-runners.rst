@@ -322,6 +322,7 @@ Links a WebAssembly file to make it available in GenVM.
    }
 
 If function _initialize is present, it will be called immediately after linking.
+``gl_call`` is not available to it (see :ref:`gvm-vm-runner-startup`).
 
 .. _gvm-def-start-wasm:
 
@@ -461,7 +462,8 @@ once per :term:`sub-VM`. :ref:`gvm-def-det-mode` and
 A load action occurs when:
 
 - spawning the :term:`sub-VM`'s main (entry-point) runner;
-- resolving a ``Depends`` or ``With`` action in a ``runner.json``;
+- resolving a ``Depends`` or ``With`` action in a ``runner.json``, before any
+  ``LinkWasm`` runs (see :ref:`gvm-vm-runner-startup`);
 - executing the ``MapFile`` ``gl_call``;
 - registering a runner via the ``RegisterRunner`` ``gl_call``;
 - receiving a custom-runner grant at :term:`sub-VM` creation

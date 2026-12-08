@@ -176,6 +176,8 @@ impl Context {
     }
 
     pub fn set_env(&mut self, env: &runners::actions::Env) -> anyhow::Result<()> {
+        self.env_buf.clear();
+        self.env_offsets.clear();
         for (name, val) in &env.vars {
             let off: u32 = self
                 .env_buf

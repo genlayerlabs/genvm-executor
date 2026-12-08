@@ -1,5 +1,7 @@
+use super::linearize::next_action_context;
+use super::run::classify_instantiate_error;
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 fn hash(n: u8) -> Bytes32Hash {
     Bytes32Hash::from_bytes([n; 32])

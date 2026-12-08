@@ -76,14 +76,26 @@ For top-level execution, ``entry_kind`` is
 :ref:`gvm-def-enum-value-entry-kind-main` and ``entry_stage_data`` is absent
 data. Sub-VM operations may create sandbox or consensus-stage messages.
 
+.. _gvm-vm-runner-startup:
+
 Runner Startup
 --------------
 
-The selected runner is loaded and its initialization actions are applied until
-:ref:`gvm-def-start-wasm` is reached. Actions may map files, set process
-arguments, add environment variables, or link additional WASM modules. Linked
-modules that export ``_initialize`` execute that function before startup
-continues.
+The selected runner is loaded and its initialization actions are applied up to
+the first :ref:`gvm-def-start-wasm` in 2 passes:
+
+#. The action tree is walked in order up to ``StartWasm``, and each ``Depends``
+   and ``With`` performs its runner load action. No WASM runs in this pass.
+   Actions without a ``StartWasm`` are rejected with
+   :ref:`gvm-def-str-trie-value-vm-error-invalid-contract-runner-malformed`
+#. The remaining actions are applied in the same order. Linked modules that
+   export ``_initialize`` execute that function before startup continues.
+   During its start function and ``_initialize``, a module sees the process
+   arguments and environment variables added before its ``LinkWasm`` or
+   ``StartWasm``
+
+Until ``StartWasm``, ``gl_call`` fails with ``error_forbidden``: neither a
+linked module's start function nor its ``_initialize`` reaches it.
 
 The ``StartWasm`` action instantiates the executable WASM module. Its ``_start``
 entrypoint then consumes the startup message and produces the VM result.

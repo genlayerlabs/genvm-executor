@@ -171,3 +171,20 @@ Added
 
 #. The startup message carries ``create2``. See
    :ref:`gvm-vm-startup-message`
+
+.. _gvm-changelog-v0-5:
+
+v0.5
+----
+
+Breaking
+~~~~~~~~
+
+#. :term:`Runner` startup loads every ``Depends`` and ``With`` runner before
+   any ``LinkWasm`` module is instantiated, and rejects initialization actions
+   without ``StartWasm`` before running any WASM. See :ref:`gvm-vm-runner-startup`
+#. ``gl_call`` fails with ``error_forbidden`` until ``StartWasm``, so linked
+   modules cannot reach it from their start function or ``_initialize``
+#. During its start function and ``_initialize``, a linked module sees the
+   process arguments and environment variables added before its ``LinkWasm``;
+   environment variables were previously visible only from ``StartWasm``

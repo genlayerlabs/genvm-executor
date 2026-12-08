@@ -1,14 +1,20 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::int_traits::*;
 use crate::{public_abi, rt, runners, wasi};
 
-use anyhow::Context as _;
-use genlayer_calldata::elide::{user_format, UserLogStr};
+use genlayer_calldata::elide::UserLogStr;
 use genlayer_sdk::abi;
 use genvm_common::internal_constants::{memory_limiter_consts, top_limits};
 use genvm_common::*;
 use rt::errors::ResultExt as _;
+
+mod linearize;
+mod resolve;
+mod run;
+
+pub(crate) use resolve::resolve_runner_id;
+use resolve::{Resolved, ResolvedKind};
 
 pub struct Ctx<'a, 'b> {
     pub env: runners::actions::Env,
@@ -18,293 +24,17 @@ pub struct Ctx<'a, 'b> {
     pub vm: &'b mut rt::vm::VMBase,
 }
 
-fn next_action_context(
-    capture: genvm_common::debug_mode::Capture,
-    contexts: &VecDeque<String>,
-    context: String,
-) -> VecDeque<String> {
-    match capture {
-        genvm_common::debug_mode::Capture::Disabled => VecDeque::new(),
-        genvm_common::debug_mode::Capture::Unbounded => {
-            let mut contexts = contexts.clone();
-            contexts.push_back(context);
-            contexts
-        }
-        genvm_common::debug_mode::Capture::Bounded => {
-            const CONTEXT_LIMIT: usize = 16;
-
-            let mut contexts = contexts.clone();
-            contexts.push_back(context);
-            if contexts.len() >= CONTEXT_LIMIT {
-                if contexts.get(1).map(String::as_str) == Some("...") {
-                    contexts.remove(2);
-                } else {
-                    contexts[1] = "...".to_owned();
-                    while contexts.len() > CONTEXT_LIMIT {
-                        contexts.remove(2);
-                    }
-                }
-            }
-            contexts
-        }
+impl Ctx<'_, '_> {
+    /// Applies `action` of the already loaded `runner`: loads every runner it
+    /// reaches before running any wasm
+    pub async fn apply(
+        &mut self,
+        action: &runners::InitAction,
+        runner: runners::cache::ArchivePin,
+    ) -> anyhow::Result<wasmtime::Instance> {
+        let linear = self.linearize(action, runner).await?;
+        self.run(linear).await
     }
-}
-
-/// Only the entry point may end a run with a value, not a start function or `_initialize`
-fn reject_init_return(e: wasmtime::Error) -> Result<wasmtime::Error, anyhow::Error> {
-    if !e.is::<wasi::genlayer_sdk::ContractReturn>() {
-        return Ok(e);
-    }
-    log_warn!(@user; "contract returned during wasm initialization, which is not allowed; only its entry point may return");
-    Err(rt::errors::vm_error!(
-        public_abi::VmError::invalid_contract().val(),
-        "contract returned during wasm initialization"
-    )
-    .into())
-}
-
-/// Instantiation also runs the start function, whose traps and host calls keep
-/// their own classification; a host failure is internal; any other failure is
-/// the module not linking
-fn classify_instantiate_error(e: wasmtime::Error) -> anyhow::Error {
-    let e = match reject_init_return(e) {
-        Ok(e) => e,
-        Err(returned) => return returned,
-    };
-    let raised_by_execution = e.is::<wasmtime::Trap>()
-        || e.is::<wiggle::GuestError>()
-        || e.is::<rt::errors::Error>()
-        || e.is::<wasmtime::OutOfMemory>();
-    if raised_by_execution {
-        return e.into();
-    }
-    // `chain` also follows `source()`, which is where e.g. `memfd::Error` keeps its io error
-    let by_host = e
-        .chain()
-        .any(|c| c.is::<rustix::io::Errno>() || c.is::<std::io::Error>());
-    if by_host {
-        return rt::errors::Error::internal(format!("host failure during instantiation: {e:#}"))
-            .into();
-    }
-    rt::errors::Error::wrap(
-        public_abi::VmError::invalid_contract().wasm().linking(),
-        anyhow::Error::from(e),
-    )
-    .into()
-}
-
-fn maps_into_vm(to: &str) -> bool {
-    wasi::vfs::split_normalize_path(to, true)
-        .first()
-        .map(std::ops::Deref::deref)
-        == Some("vm")
-}
-
-/// Rejects mapping targets that are forbidden or could escape their intended
-/// location. `maps_into_vm` only inspects the first component, so a `..`
-/// component (e.g. from an archive entry name like `../vm/secrets`) would slip
-/// past it and resolve into `/vm/` once the VFS normalizes the path.
-pub fn check_mapping_target(to: &str) -> anyhow::Result<()> {
-    if maps_into_vm(to) {
-        return Err(runners::malformed_runner_error(format!(
-            "mapping into /vm/ is forbidden: {}",
-            UserLogStr(to)
-        ))
-        .into());
-    }
-    if to.split('/').any(|component| component == "..") {
-        return Err(runners::malformed_runner_error(format!(
-            "mapping path with a '..' component is forbidden: {}",
-            UserLogStr(to)
-        ))
-        .into());
-    }
-    Ok(())
-}
-
-/// How a resolved runner id should be loaded into the archive cache.
-pub(crate) enum ResolvedKind {
-    /// A packaged `name:hash` runner read from the runners directory.
-    Disk {
-        name: symbol_table::GlobalSymbol,
-        hash: Bytes32Hash,
-    },
-    /// `chain:<address>:<d|f>:<slot>` -- code blob read from a storage slot. The
-    /// current contract (`contract`) also resolves here, pointing at its own
-    /// address/state/`code_slot`.
-    Chain {
-        address: calldata::Address,
-        on: runners::ChainState,
-        slot: crate::SlotID,
-    },
-    /// `custom:<hash>` -- a runner registered at runtime. Carries no data: a
-    /// `custom:` runner resolves against the VM's loaded set only, never a
-    /// registry lookup, so the load action needs nothing but the canonical id.
-    Custom,
-}
-
-/// A runner id resolved to its canonical cache key together with the way it
-/// should be loaded.
-pub(crate) struct Resolved {
-    id: symbol_table::GlobalSymbol,
-    kind: ResolvedKind,
-}
-
-impl From<runners::Id> for Resolved {
-    fn from(id: runners::Id) -> Self {
-        let kind = match &id {
-            runners::Id::Builtin { name, hash } => ResolvedKind::Disk {
-                name: *name,
-                hash: *hash,
-            },
-            runners::Id::Chain { address, on, slot } => ResolvedKind::Chain {
-                address: *address,
-                on: *on,
-                slot: *slot,
-            },
-            runners::Id::Custom { .. } => ResolvedKind::Custom,
-        };
-        Self {
-            id: id.canonical(),
-            kind,
-        }
-    }
-}
-
-/// Resolves a runner id to its canonical cache key and load strategy.
-///
-/// Free-standing so it can be shared between contract initialization
-/// ([`Ctx`]) and runtime `gl_call`s ([`load_action`]).
-pub(crate) async fn resolve_runner_id(
-    supervisor: &rt::supervisor::Supervisor,
-    limiter: &rt::memlimiter::Limiter,
-    topmost_runner_id: &runners::Id,
-    id: &str,
-) -> anyhow::Result<runners::Id> {
-    let Some(parsed) = runners::parse_runner_id(id) else {
-        return Err(
-            runners::malformed_runner_error("runner id doesn't match expected format").into(),
-        );
-    };
-
-    let resolved: runners::Id = match parsed {
-        runners::IdUnresolved::Contract => topmost_runner_id.clone(),
-        runners::IdUnresolved::Builtin { name, hash } => {
-            let hash: Bytes32Hash = if hash == "test" || hash == "latest" {
-                if !supervisor.shared_data.debug_mode.allows_latest_resolution() {
-                    log_warn!(@user; ":{} runner used in non-debug mode, this is not allowed", UserLogStr(&hash));
-                    return Err(runners::malformed_runner_error(
-                        "runner id doesn't match expected format",
-                    )
-                    .into());
-                }
-                let new_latest = supervisor.runner_cache.get_latest(&name);
-                log_info!(runner_id = name.as_str(), tag = hash.as_str(); "resolving :test/:latest runner");
-                let Some(new_latest) = new_latest else {
-                    return Err(runners::malformed_runner_error(
-                        "runner id doesn't match expected format",
-                    )
-                    .into());
-                };
-                Bytes32Hash::from_gvm32(new_latest).map_err(|e| {
-                    runners::malformed_runner_error(format!(
-                        "runner hash `{new_latest}` is not valid gvm32: {e}"
-                    ))
-                })?
-            } else {
-                Bytes32Hash::from_gvm32(&hash).map_err(|e| {
-                    runners::malformed_runner_error(format!(
-                        "runner hash `{}` is not valid gvm32: {e}",
-                        UserLogStr(&hash)
-                    ))
-                })?
-            };
-
-            let hash_gvm32 = hash.to_gvm32();
-            // A contract picks this pair, so an uninstalled one must reach it
-            // as a canonical error rather than as an internal abort. A runner
-            // none of whose forks is active fails identically, as on an
-            // executor that does not ship it.
-            match supervisor.runner_cache.get_version(&name, &hash_gvm32) {
-                None => {
-                    return Err(runners::malformed_runner_error(format!(
-                        "runner `{}:{hash_gvm32}` is not installed",
-                        UserLogStr(&name)
-                    ))
-                    .into());
-                }
-                Some(version) if !version.is_visible_in(&supervisor.forks) => {
-                    return Err(runners::malformed_runner_error(format!(
-                        "runner `{}:{hash_gvm32}` is not available on this network",
-                        UserLogStr(&name)
-                    ))
-                    .into());
-                }
-                Some(_) => {}
-            }
-
-            runners::Id::Builtin {
-                name: symbol_table::GlobalSymbol::new(&name),
-                hash,
-            }
-        }
-        runners::IdUnresolved::Chain { address, on, slot } => {
-            let on = on.unwrap_or(runners::ChainState::Decided);
-            let slot = match slot {
-                Some(s) => s,
-                None => {
-                    let mode = on.host_storage_type().ok_or_else(|| {
-                        runners::malformed_runner_error(
-                            "deploy-state chain runner cannot resolve its code slot from chain",
-                        )
-                    })?;
-                    let mut storage = rt::vm::storage::Storage::new(
-                        address,
-                        supervisor.get_storage_limiter(),
-                        limiter.clone(),
-                        crate::wasi::genlayer_sdk::StorageHostHolder(
-                            supervisor.host.clone(),
-                            crate::wasi::genlayer_sdk::ReadToken {
-                                account: address,
-                                mode,
-                            },
-                        ),
-                    );
-                    storage.resolve_code_slot().await.with_ctx(|| {
-                        format!(
-                            "resolving code slot for chain runner 0x{}",
-                            address.checksum_hex_string()
-                        )
-                    })?
-                }
-            };
-            runners::Id::Chain { address, on, slot }
-        }
-        runners::IdUnresolved::Custom { hash } => {
-            let hash = Bytes32Hash::from_gvm32(&hash).map_err(|e| {
-                runners::malformed_runner_error(format!(
-                    "custom runner hash `{}` is not valid gvm32: {e}",
-                    UserLogStr(&hash)
-                ))
-            })?;
-            runners::Id::Custom { hash }
-        }
-    };
-
-    Ok(resolved)
-}
-
-async fn resolve_runner(
-    supervisor: &rt::supervisor::Supervisor,
-    limiter: &rt::memlimiter::Limiter,
-    topmost_runner_id: &runners::Id,
-    id: &str,
-) -> anyhow::Result<Resolved> {
-    Ok(
-        resolve_runner_id(supervisor, limiter, topmost_runner_id, id)
-            .await?
-            .into(),
-    )
 }
 
 /// Validates a `Sandbox`/`RunNondet` `custom_runners` grant list against the
@@ -811,6 +541,35 @@ async fn register_runner_load_into(
     Ok(id)
 }
 
+fn maps_into_vm(to: &str) -> bool {
+    wasi::vfs::split_normalize_path(to, true)
+        .first()
+        .map(std::ops::Deref::deref)
+        == Some("vm")
+}
+
+/// Rejects mapping targets that are forbidden or could escape their intended
+/// location. `maps_into_vm` only inspects the first component, so a `..`
+/// component (e.g. from an archive entry name like `../vm/secrets`) would slip
+/// past it and resolve into `/vm/` once the VFS normalizes the path.
+pub fn check_mapping_target(to: &str) -> anyhow::Result<()> {
+    if maps_into_vm(to) {
+        return Err(runners::malformed_runner_error(format!(
+            "mapping into /vm/ is forbidden: {}",
+            UserLogStr(to)
+        ))
+        .into());
+    }
+    if to.split('/').any(|component| component == "..") {
+        return Err(runners::malformed_runner_error(format!(
+            "mapping path with a '..' component is forbidden: {}",
+            UserLogStr(to)
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 /// Maps a file (or, when `file` ends with `/`, a directory subtree) from a
 /// runner archive into the VM filesystem at `to`. Mirrors [`InitAction::MapFile`]
 /// so the runtime `MapFile` `gl_call` behaves identically.
@@ -901,346 +660,6 @@ pub(crate) async fn map_runner_file(
     let arch = load_action(supervisor, limiter, loaded, det_fingerprint, runner.into()).await?;
     map_archive_file(preview1, limiter, &arch, path_in_runner, path_in_vfs)?;
     Ok(())
-}
-
-impl Ctx<'_, '_> {
-    async fn resolve_runner(&self, id: &str) -> anyhow::Result<Resolved> {
-        let limiter = self.vm.store.data().limits.clone();
-        resolve_runner(self.supervisor, &limiter, &self.topmost_runner_id, id).await
-    }
-
-    async fn get_arch(
-        &mut self,
-        resolved: Resolved,
-    ) -> anyhow::Result<(symbol_table::GlobalSymbol, runners::cache::ArchivePin)> {
-        // A `Depends`/`With` in a runner.json goes through the load action, so a
-        // `custom:` dependency resolves against this VM's loaded set only --
-        // a granted `custom:` runner cannot pull in a non-granted one.
-        let id = resolved.id;
-        let is_det = self.vm.config_copy.permissions.deterministic;
-        let data = self.vm.store.data_mut();
-        let limiter = data.limits.clone();
-        let crate::wasi::genlayer_sdk::Context { loaded, data, .. } =
-            &mut data.genlayer_ctx.genlayer_sdk;
-        let det_fingerprint = is_det.then_some(&mut data.det_subvm_hashes);
-        let pin = load_action(self.supervisor, &limiter, loaded, det_fingerprint, resolved).await?;
-        Ok((id, pin))
-    }
-
-    async fn link_wasm(
-        &self,
-        contents: bytes::Bytes,
-        current: symbol_table::GlobalSymbol,
-        path: &str,
-    ) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
-        self.supervisor
-            .get_wasm_module(
-                contents,
-                current,
-                path,
-                self.vm.config_copy.permissions.deterministic,
-            )
-            .await
-    }
-
-    pub async fn apply(
-        &mut self,
-        action: &runners::InitAction,
-        current: symbol_table::GlobalSymbol,
-        current_runner_arch: &runners::ArchiveCache,
-    ) -> anyhow::Result<Option<wasmtime::Instance>> {
-        use runners::InitAction;
-
-        #[derive(Clone)]
-        enum RunnerArchive<'a> {
-            Borrowed(&'a runners::ArchiveCache),
-            Owned(runners::cache::ArchivePin),
-        }
-
-        impl<'a> std::ops::Deref for RunnerArchive<'a> {
-            type Target = runners::ArchiveCache;
-
-            fn deref(&self) -> &Self::Target {
-                match self {
-                    Self::Borrowed(arch) => arch,
-                    Self::Owned(arch) => arch,
-                }
-            }
-        }
-
-        enum Work<'a> {
-            SetState {
-                current: symbol_table::GlobalSymbol,
-                current_runner_arch: RunnerArchive<'a>,
-                contexts: VecDeque<String>,
-            },
-            Action(InitAction),
-        }
-
-        let context_capture = self.supervisor.shared_data.debug_mode.capture();
-        let next_context = |contexts: &VecDeque<String>, context: String| {
-            next_action_context(context_capture, contexts, context)
-        };
-
-        let apply_contexts = |mut err: anyhow::Error, contexts: &VecDeque<String>| {
-            for context in contexts.iter().rev() {
-                err = err.context(context.clone());
-            }
-            err
-        };
-        macro_rules! try_context {
-            ($expr:expr, $contexts:expr) => {
-                match $expr {
-                    Ok(v) => v,
-                    Err(e) => return Err(apply_contexts(e.into(), $contexts)),
-                }
-            };
-        }
-
-        let mut current = current;
-        let mut current_runner_arch = RunnerArchive::Borrowed(current_runner_arch);
-        let mut contexts = VecDeque::new();
-        let mut stack = vec![Work::Action(action.clone())];
-
-        while let Some(work) = stack.pop() {
-            let action = match work {
-                Work::SetState {
-                    current: next_current,
-                    current_runner_arch: next_arch,
-                    contexts: next_contexts,
-                } => {
-                    current = next_current;
-                    current_runner_arch = next_arch;
-                    contexts = next_contexts;
-                    continue;
-                }
-                Work::Action(action) => action,
-            };
-
-            match action {
-                InitAction::MapFile { to, file } => {
-                    let limiter = self.vm.store.data_mut().limits.clone();
-                    let preview1 = &mut self.vm.store.data_mut().genlayer_ctx_mut().preview1;
-                    try_context!(
-                        map_archive_file(preview1, &limiter, &current_runner_arch, &file, &to),
-                        &contexts
-                    );
-                }
-                InitAction::AddEnv { name, val } => {
-                    try_context!(self.env.set_patching(&name, &val), &contexts);
-                }
-                InitAction::SetArgs(args) => {
-                    try_context!(
-                        self.vm
-                            .store
-                            .data_mut()
-                            .genlayer_ctx_mut()
-                            .preview1
-                            .set_args(&args),
-                        &contexts
-                    );
-                }
-                InitAction::LinkWasm(path) => {
-                    let contents = try_context!(
-                        current_runner_arch.get_file(&path).with_ctx(|| format!(
-                            "getting file {}",
-                            user_format(format_args!("{path:?}"))
-                        )),
-                        &contexts
-                    );
-
-                    let module = try_context!(
-                        self.link_wasm(contents, current, &path)
-                            .await
-                            .with_context(|| format!(
-                                "linking wasm {}",
-                                user_format(format_args!("{path:?}"))
-                            )),
-                        &contexts
-                    );
-
-                    let instance = {
-                        let instance = try_context!(
-                            self.vm
-                                .linker
-                                .instantiate_async(&mut self.vm.store, &module)
-                                .await
-                                .map_err(classify_instantiate_error)
-                                .with_context(|| format!(
-                                    "instantiating {}",
-                                    user_format(format_args!("{path:?}"))
-                                )),
-                            &contexts
-                        );
-                        let name = try_context!(
-                            module.name().ok_or_else(|| {
-                                rt::errors::vm_error!(
-                                    public_abi::VmError::invalid_contract().wasm().linking(),
-                                    "can't link unnamed module {} of {current}",
-                                    user_format(format_args!("{path:?}"))
-                                )
-                            }),
-                            &contexts
-                        );
-                        try_context!(
-                            self.vm
-                                .linker
-                                .instance(&mut self.vm.store, name, instance)
-                                .map_err(|e| {
-                                    rt::errors::Error::wrap(
-                                        public_abi::VmError::invalid_contract().wasm().linking(),
-                                        e,
-                                    )
-                                })
-                                .with_ctx(|| {
-                                    format!(
-                                        "linking instance {} for {}",
-                                        UserLogStr(name),
-                                        user_format(format_args!("{path:?}"))
-                                    )
-                                }),
-                            &contexts
-                        );
-                        instance
-                    };
-                    match instance.get_typed_func::<(), ()>(&mut self.vm.store, "_initialize") {
-                        Err(_) => {}
-                        Ok(func) => {
-                            log_info!(runner = current_runner_arch.runner_id().as_str(), path = path; "calling _initialize");
-                            try_context!(
-                                func.call_async(&mut self.vm.store, ())
-                                    .await
-                                    .map_err(|e| reject_init_return(e)
-                                        .map_or_else(|returned| returned, anyhow::Error::from)),
-                                &contexts
-                            );
-                        }
-                    }
-                }
-                InitAction::StartWasm(path) => {
-                    try_context!(
-                        self.vm
-                            .store
-                            .data_mut()
-                            .genlayer_ctx_mut()
-                            .preview1
-                            .set_env(&self.env),
-                        &contexts
-                    );
-                    let contents = try_context!(
-                        current_runner_arch.get_file(&path).with_ctx(|| format!(
-                            "getting file {}",
-                            user_format(format_args!("{path:?}"))
-                        )),
-                        &contexts
-                    );
-                    let module = try_context!(
-                        self.link_wasm(contents, current, &path)
-                            .await
-                            .with_context(|| format!(
-                                "linking wasm {}",
-                                user_format(format_args!("{path:?}"))
-                            )),
-                        &contexts
-                    );
-
-                    return Ok(Some(try_context!(
-                        self.vm
-                            .linker
-                            .instantiate_async(&mut self.vm.store, &module)
-                            .await
-                            .map_err(classify_instantiate_error)
-                            .with_context(|| format!(
-                                "instantiating {}",
-                                user_format(format_args!("{path:?}"))
-                            )),
-                        &contexts
-                    )));
-                }
-                InitAction::When { cond, action: next } => {
-                    if (cond == runners::WasmMode::Det)
-                        == self.vm.config_copy.permissions.deterministic
-                    {
-                        stack.push(Work::Action(*next));
-                    }
-                }
-                InitAction::Seq(vec) => {
-                    for act in vec.into_iter().rev() {
-                        stack.push(Work::Action(act));
-                    }
-                }
-                InitAction::With {
-                    runner: uid,
-                    action: next,
-                } => {
-                    let resolved = try_context!(self.resolve_runner(&uid).await, &contexts);
-                    let (uid, new_arch) = try_context!(self.get_arch(resolved).await, &contexts);
-
-                    let old_current = current;
-                    let old_arch = current_runner_arch.clone();
-                    let old_contexts = contexts.clone();
-
-                    let next_contexts = next_context(&contexts, format!("With {uid}"));
-
-                    stack.push(Work::SetState {
-                        current: old_current,
-                        current_runner_arch: old_arch,
-                        contexts: old_contexts,
-                    });
-                    stack.push(Work::Action(*next));
-                    stack.push(Work::SetState {
-                        current: uid,
-                        current_runner_arch: RunnerArchive::Owned(new_arch),
-                        contexts: next_contexts,
-                    });
-                }
-                InitAction::Depends(uid) => {
-                    let resolved = try_context!(self.resolve_runner(&uid).await, &contexts);
-
-                    if self.visited.insert(resolved.id) {
-                        let uid = resolved.id;
-                        log_trace!(uid = uid; "adding dependency");
-
-                        let (uid, new_arch) = try_context!(
-                            self.get_arch(resolved)
-                                .await
-                                .with_context(|| format!("getting archive for {uid}")),
-                            &contexts
-                        );
-
-                        let new_action = try_context!(
-                            new_arch
-                                .get_actions()
-                                .await
-                                .with_ctx(|| format!("loading {uid} runner.json")),
-                            &contexts
-                        );
-
-                        let old_current = current;
-                        let old_arch = current_runner_arch.clone();
-                        let old_contexts = contexts.clone();
-
-                        let next_contexts =
-                            next_context(&contexts, format!("applying Depends {uid}"));
-
-                        stack.push(Work::SetState {
-                            current: old_current,
-                            current_runner_arch: old_arch,
-                            contexts: old_contexts,
-                        });
-                        stack.push(Work::Action((*new_action).clone()));
-                        stack.push(Work::SetState {
-                            current: uid,
-                            current_runner_arch: RunnerArchive::Owned(new_arch),
-                            contexts: next_contexts,
-                        });
-                    }
-                }
-            }
-        }
-
-        Ok(None)
-    }
 }
 
 #[cfg(test)]

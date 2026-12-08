@@ -210,6 +210,10 @@ pub struct Context {
     /// cannot otherwise reach the store limiter.
     pub limiter: rt::memlimiter::Limiter,
 
+    /// Set while runner init links modules, so their start functions and
+    /// `_initialize` cannot reach the host through `gl_call`
+    pub gl_call_forbidden: bool,
+
     pub start_time: std::time::Instant,
     pub prev_time: std::time::Instant,
 }
@@ -316,6 +320,7 @@ impl Context {
             data: *data,
             loaded: Default::default(),
             limiter,
+            gl_call_forbidden: false,
             start_time: now,
             prev_time: now,
         }
@@ -536,6 +541,10 @@ impl generated::genlayer_sdk::GenlayerSdk for ContextVFS<'_> {
         request: wiggle::GuestPtr<u8>,
         request_len: u32,
     ) -> Result<generated::types::Fd, generated::types::Error> {
+        if self.context.gl_call_forbidden {
+            return Err(generated::types::Errno::Forbidden.into());
+        }
+
         let request = request.as_array(request_len);
         let cow = mem.as_cow(request)?;
 
