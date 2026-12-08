@@ -4240,6 +4240,52 @@ async fn init_dependency_with_malformed_archive_is_internal() {
     assert_internal(res, "cannot open ZIP archive");
 }
 
+fn push_uleb(out: &mut Vec<u8>, mut v: usize) {
+    loop {
+        let byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(byte);
+            return;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+/// Valid wasm whose single `br_table` has more targets than Cranelift compiles
+fn wasm_with_br_table(targets: usize) -> Vec<u8> {
+    let mut body = vec![0x00, 0x02, 0x40, 0x41, 0x00, 0x0e];
+    push_uleb(&mut body, targets);
+    body.resize(body.len() + targets + 1, 0x00);
+    body.extend_from_slice(&[0x0b, 0x0b]);
+
+    let mut code = vec![0x01];
+    push_uleb(&mut code, body.len());
+    code.extend_from_slice(&body);
+
+    let mut wasm = vec![
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03,
+        0x02, 0x01, 0x00, 0x0a,
+    ];
+    push_uleb(&mut wasm, code.len());
+    wasm.extend_from_slice(&code);
+    wasm
+}
+
+#[tokio::test]
+async fn init_compile_failure_after_validation_is_internal() {
+    let wasm = wasm_with_br_table(70_000);
+    let res = init_outcome(
+        &[
+            ("runner.json", br#"{"StartWasm": "main.wasm"}"#),
+            ("main.wasm", &wasm),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_internal(res, "compiling wasm");
+}
+
 #[tokio::test]
 async fn init_unknown_import_is_wasm_linking() {
     let res = init_outcome(
