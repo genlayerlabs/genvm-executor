@@ -4,9 +4,6 @@ use genvm_common::internal_constants::wasm_limits;
 
 const EMPTY_WASM: &[u8] = b"\0asm\x01\0\0\0";
 
-/// Declares `() -> (i32, i32)`, valid only with multi-value enabled
-const MULTI_VALUE_WASM: &[u8] = b"\0asm\x01\0\0\0\x01\x06\x01\x60\x00\x02\x7f\x7f";
-
 const MODULE_PATH: &str = "test.wasm";
 
 const LINE_FORK: &str = "genvm/executor/v0.4";
@@ -64,18 +61,37 @@ fn registered_runner() -> (String, symbol_table::GlobalSymbol) {
 }
 
 fn precompile(supervisor: &Supervisor, runner: symbol_table::GlobalSymbol, is_det: bool) {
+    precompile_for(supervisor, runner, is_det, Backend::Cranelift);
+}
+
+fn precompile_for(
+    supervisor: &Supervisor,
+    runner: symbol_table::GlobalSymbol,
+    is_det: bool,
+    backend: Backend,
+) {
     let serialized = supervisor
-        .engines
+        .engines_for(backend)
         .get(is_det)
         .precompile_module(EMPTY_WASM)
         .unwrap();
-    write_precompiled(supervisor, runner, is_det, &serialized);
+    write_precompiled_for(supervisor, runner, is_det, backend, &serialized);
 }
 
 fn write_precompiled(
     supervisor: &Supervisor,
     runner: symbol_table::GlobalSymbol,
     is_det: bool,
+    contents: &[u8],
+) {
+    write_precompiled_for(supervisor, runner, is_det, Backend::Cranelift, contents);
+}
+
+fn write_precompiled_for(
+    supervisor: &Supervisor,
+    runner: symbol_table::GlobalSymbol,
+    is_det: bool,
+    backend: Backend,
     contents: &[u8],
 ) {
     let (id, hash) = runners::verify_runner(runner.as_str()).unwrap();
@@ -87,7 +103,7 @@ fn write_precompiled(
         .join(crate::caching::PRECOMPILE_DIR_NAME);
     runners::append_runner_subpath(id, hash, &mut path);
     path.push(crate::caching::path_in_zip_to_hash(MODULE_PATH));
-    path.set_extension(crate::caching::DET_NON_DET_PRECOMPILED_SUFFIX.get(is_det));
+    path.set_extension(crate::caching::precompiled_suffix(backend, is_det));
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
 }
@@ -144,7 +160,7 @@ async fn assert_compiler_failure_is_internal(det_compiler: bool, nondet_compiler
     let fixture = fixture(det_compiler, nondet_compiler).await;
     let supervisor = &fixture.context.data.supervisor;
     let failing_mode = !det_compiler;
-    Supervisor::validate_wasm(supervisor.engines.get(failing_mode), EMPTY_WASM).unwrap();
+    Supervisor::validate_wasm(EMPTY_WASM).unwrap();
     let error = compile(supervisor, EMPTY_WASM, failing_mode)
         .await
         .err()
@@ -202,26 +218,48 @@ async fn invalid_wasm_remains_a_validation_vm_error() {
     }
 }
 
-#[tokio::test]
-async fn each_mode_validates_against_its_own_engine_features() {
-    let fixture = fixture_with_engines(DetNondet {
-        det: engine(|c| {
-            c.wasm_features(wasmparser::WasmFeatures::MULTI_VALUE, false);
-        }),
-        non_det: engine(|c| {
-            c.wasm_features(wasmparser::WasmFeatures::MULTI_VALUE, true);
-        }),
-    })
-    .await;
-    let supervisor = &fixture.context.data.supervisor;
+#[test]
+fn every_engine_has_the_pinned_features() {
+    let no_cache = |c: &mut wasmtime::Config| {
+        c.cache(None);
+        Ok(())
+    };
+    let cranelift = create_engines(no_cache).unwrap();
+    let winch = create_winch_engines(no_cache).unwrap();
+    for (name, engine) in [
+        ("cranelift det", &cranelift.det),
+        ("cranelift non-det", &cranelift.non_det),
+        ("winch det", &winch.det),
+        ("winch non-det", &winch.non_det),
+    ] {
+        assert_eq!(*engine.config().get_features(), WASM_FEATURES, "{name}");
+    }
+}
 
-    assert_validation_error(
-        compile(supervisor, MULTI_VALUE_WASM, true)
-            .await
-            .err()
-            .unwrap(),
-    );
-    compile(supervisor, MULTI_VALUE_WASM, false).await.unwrap();
+/// `(call_ref $t (ref.func $f))`: typed function references are not accepted
+const CALL_REF_WAT: &str = r#"(module
+  (type $t (func (result i32)))
+  (func $f (type $t) (i32.const 7))
+  (elem declare func $f)
+  (func (export "run") (result i32)
+    (call_ref $t (ref.func $f))))"#;
+
+#[tokio::test]
+async fn out_of_spec_proposal_is_a_validation_error_on_both_backends() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let wasm = bytes::Bytes::from(wat::parse_str(CALL_REF_WAT).unwrap());
+    for backend in [Backend::Cranelift, Backend::Winch] {
+        for is_det in [true, false] {
+            let error = supervisor
+                .compile_wasm(wasm.clone(), MODULE_PATH, is_det, backend)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{backend:?} det={is_det} accepted call_ref"));
+            assert_validation_error(error);
+        }
+    }
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -275,7 +313,7 @@ async fn corrupt_precompiled_module_recompiles_only_its_mode() {
 }
 
 #[tokio::test]
-async fn winch_modules_skip_precompiled_and_are_cached_apart() {
+async fn winch_ignores_cranelift_artifacts_and_is_cached_apart() {
     let (registry, runner) = registered_runner();
     let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
     let supervisor = &fixture.context.data.supervisor;
@@ -301,6 +339,67 @@ async fn winch_modules_skip_precompiled_and_are_cached_apart() {
         &winch_engines.det
     ));
     assert_eq!((hits(), compiled()), (1, 1));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn winch_loads_its_own_precompiled_artifact_per_mode() {
+    let (registry, runner) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    let winch_engines = supervisor.winch_engines.as_ref().unwrap();
+    precompile_for(supervisor, runner, true, Backend::Winch);
+
+    let det = get_backend_module(supervisor, runner, true, Backend::Winch).await;
+    assert!(wasmtime::Engine::same(det.engine(), &winch_engines.det));
+    get_backend_module(supervisor, runner, false, Backend::Winch).await;
+    for (is_det, precompiled) in [(true, 1), (false, 0)] {
+        assert_eq!(
+            module_metric(supervisor, is_det, "precompile_hits"),
+            precompiled,
+            "{}",
+            mode_name(is_det)
+        );
+        assert_eq!(
+            module_metric(supervisor, is_det, "compiled_modules"),
+            1 - precompiled,
+            "{}",
+            mode_name(is_det)
+        );
+    }
+
+    // Cranelift does not take the Winch artifact either
+    get_module(supervisor, runner, true).await;
+    assert_eq!(module_metric(supervisor, true, "compiled_modules"), 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn winch_artifact_of_an_unlisted_runner_is_never_loaded() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    let custom = runners::Id::Custom {
+        hash: Bytes32Hash::from_bytes([7; 32]),
+    }
+    .canonical();
+    precompile_for(supervisor, custom, true, Backend::Winch);
+
+    get_backend_module(supervisor, custom, true, Backend::Winch).await;
+    assert_eq!(module_metric(supervisor, true, "precompile_hits"), 0);
+    assert_eq!(module_metric(supervisor, true, "compiled_modules"), 1);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn corrupt_winch_artifact_recompiles() {
+    let (registry, runner) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    write_precompiled_for(supervisor, runner, true, Backend::Winch, b"not a module");
+
+    get_backend_module(supervisor, runner, true, Backend::Winch).await;
+    assert_eq!(module_metric(supervisor, true, "precompile_hits"), 0);
+    assert_eq!(module_metric(supervisor, true, "compiled_modules"), 1);
     fixture.shutdown().await;
 }
 
@@ -489,6 +588,249 @@ async fn unregistered_builtin_and_chain_runners_are_user_wasm() {
             .await
             .unwrap();
         assert_eq!(charged(&limiter), one_function_charge(), "{runner}");
+    }
+    fixture.shutdown().await;
+}
+
+// -- backend choice --
+
+fn runner_hash(n: u8) -> Bytes32Hash {
+    Bytes32Hash::from_bytes([n; 32])
+}
+
+/// `py-test:<hash 1>` and `softfloat-test:<hash 2>` are in `all.json`
+fn two_registry_runners() -> EmissionTestContext {
+    let entry = |name: &str, n: u8| {
+        let hash = runner_hash(n).to_gvm32();
+        format!(
+            r#""{name}": {{"latest": "{hash}", "versions": {{"{hash}": {{"forks": "{LINE_FORK}"}}}}}}"#
+        )
+    };
+    EmissionTestContext::with_registry(
+        &format!(
+            "{{{}, {}}}",
+            entry("py-test", 1),
+            entry("softfloat-test", 2)
+        ),
+        LINE_FORK,
+    )
+}
+
+fn registry_id(name: &str, n: u8) -> symbol_table::GlobalSymbol {
+    runners::Id::Builtin {
+        name: symbol_table::GlobalSymbol::from(name),
+        hash: runner_hash(n),
+    }
+    .canonical()
+}
+
+fn custom_id() -> symbol_table::GlobalSymbol {
+    runners::Id::Custom {
+        hash: runner_hash(3),
+    }
+    .canonical()
+}
+
+fn chain_id() -> symbol_table::GlobalSymbol {
+    runners::Id::Chain {
+        address: calldata::Address::zero(),
+        on: runners::ChainState::Decided,
+        slot: crate::SlotID::ZERO,
+    }
+    .canonical()
+}
+
+fn backend(supervisor: &Supervisor, modules: &[symbol_table::GlobalSymbol]) -> Backend {
+    supervisor.backend_for(modules.iter().copied())
+}
+
+/// The fixture's supervisor, stopped so that its fields can be changed
+async fn stopped(fixture: &mut EmissionTestContext) -> &mut Supervisor {
+    await_nondet_vms(&fixture.context.data.supervisor)
+        .await
+        .unwrap();
+    Arc::get_mut(&mut fixture.context.data.supervisor)
+        .expect("stopped supervisor has no worker references")
+}
+
+#[tokio::test]
+async fn registry_modules_only_run_on_cranelift() {
+    let fixture = two_registry_runners();
+    let supervisor = &fixture.context.data.supervisor;
+    let python = registry_id("py-test", 1);
+    let softfloat = registry_id("softfloat-test", 2);
+    assert_eq!(backend(supervisor, &[python]), Backend::Cranelift);
+    assert_eq!(
+        backend(supervisor, &[softfloat, python]),
+        Backend::Cranelift
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn any_user_module_moves_the_whole_vm_to_winch() {
+    let fixture = two_registry_runners();
+    let supervisor = &fixture.context.data.supervisor;
+    let python = registry_id("py-test", 1);
+    let softfloat = registry_id("softfloat-test", 2);
+    for modules in [
+        vec![custom_id()],
+        vec![chain_id()],
+        vec![softfloat, custom_id()],
+        vec![custom_id(), python],
+        vec![softfloat, chain_id(), python],
+    ] {
+        assert_eq!(backend(supervisor, &modules), Backend::Winch, "{modules:?}");
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn registry_name_with_an_unlisted_hash_is_user_wasm() {
+    let fixture = two_registry_runners();
+    let supervisor = &fixture.context.data.supervisor;
+    assert_eq!(
+        backend(supervisor, &[registry_id("py-test", 9)]),
+        Backend::Winch
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn forced_winch_takes_registry_modules_too() {
+    let mut fixture = two_registry_runners();
+    let supervisor = stopped(&mut fixture).await;
+    supervisor.force_backend = Some(Backend::Winch);
+    assert_eq!(
+        backend(supervisor, &[registry_id("py-test", 1)]),
+        Backend::Winch
+    );
+}
+
+#[tokio::test]
+async fn forced_cranelift_takes_user_modules_too() {
+    let mut fixture = two_registry_runners();
+    let supervisor = stopped(&mut fixture).await;
+    supervisor.force_backend = Some(Backend::Cranelift);
+    assert_eq!(
+        backend(supervisor, &[custom_id(), registry_id("py-test", 1)]),
+        Backend::Cranelift
+    );
+}
+
+#[tokio::test]
+async fn forced_cranelift_needs_no_winch() {
+    let mut fixture = two_registry_runners();
+    let supervisor = stopped(&mut fixture).await;
+    supervisor.winch_engines = None;
+    supervisor.force_backend = Some(Backend::Cranelift);
+    assert_eq!(backend(supervisor, &[custom_id()]), Backend::Cranelift);
+}
+
+#[tokio::test]
+async fn host_without_winch_runs_everything_on_cranelift() {
+    let mut fixture = two_registry_runners();
+    let supervisor = stopped(&mut fixture).await;
+    supervisor.winch_engines = None;
+    assert_eq!(backend(supervisor, &[custom_id()]), Backend::Cranelift);
+}
+
+// -- Winch engines per host --
+
+fn failing_winch_engines() -> anyhow::Result<DetNondet<wasmtime::Engine>> {
+    anyhow::bail!("broken Winch config")
+}
+
+#[test]
+fn host_without_winch_falls_back_without_creating_engines() {
+    for force_backend in [None, Some(Backend::Cranelift)] {
+        let engines = winch_engines_for_host(false, force_backend, || {
+            panic!("engines created on a host that cannot run Winch")
+        })
+        .unwrap();
+        assert!(engines.is_none(), "{force_backend:?}");
+    }
+}
+
+#[test]
+fn forced_winch_on_a_host_without_it_fails_startup() {
+    let error = winch_engines_for_host(false, Some(Backend::Winch), failing_winch_engines)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("forced"), "{error:#}");
+}
+
+#[test]
+fn winch_engine_failure_on_a_capable_host_fails_startup() {
+    for force_backend in [None, Some(Backend::Cranelift), Some(Backend::Winch)] {
+        let error = winch_engines_for_host(true, force_backend, failing_winch_engines)
+            .err()
+            .unwrap_or_else(|| panic!("{force_backend:?} fell back"));
+        assert!(
+            format!("{error:#}").contains("broken Winch config"),
+            "{error:#}"
+        );
+    }
+}
+
+// -- value-slot limit --
+
+/// One function whose operand stack alone needs `extra` slots past the limit
+fn value_slots_wasm(extra: isize) -> bytes::Bytes {
+    let depth = usize::try_from(top_limits::WASM_STACK_VALUE_SLOTS)
+        .unwrap()
+        .checked_add_signed(extra)
+        .unwrap();
+    let wat = format!(
+        "(module (func (export \"f\") {} {}))",
+        "(i32.const 0)".repeat(depth),
+        "(drop)".repeat(depth)
+    );
+    bytes::Bytes::from(wat::parse_str(wat).unwrap())
+}
+
+#[tokio::test]
+async fn function_over_the_value_slot_limit_is_a_validation_error() {
+    let (registry, registered) = registered_runner();
+    let fixture = EmissionTestContext::with_registry(&registry, LINE_FORK);
+    let supervisor = &fixture.context.data.supervisor;
+    let wasm = value_slots_wasm(1);
+    for backend in [Backend::Cranelift, Backend::Winch] {
+        for is_det in [true, false] {
+            for runner in [user_runner(), registered] {
+                let error = supervisor
+                    .instantiable_module(
+                        wasm.clone(),
+                        runner,
+                        MODULE_PATH,
+                        is_det,
+                        backend,
+                        &rt::memlimiter::Limiter::new(),
+                    )
+                    .await
+                    .err()
+                    .unwrap_or_else(|| panic!("{backend:?} det={is_det} {runner} compiled"));
+                assert_vm_error(
+                    error,
+                    public_abi::VmError::invalid_contract().wasm().validating(),
+                );
+            }
+        }
+    }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn function_at_the_value_slot_limit_compiles_on_both_backends() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    for backend in [Backend::Cranelift, Backend::Winch] {
+        for is_det in [true, false] {
+            supervisor
+                .compile_wasm(value_slots_wasm(0), MODULE_PATH, is_det, backend)
+                .await
+                .unwrap();
+        }
     }
     fixture.shutdown().await;
 }

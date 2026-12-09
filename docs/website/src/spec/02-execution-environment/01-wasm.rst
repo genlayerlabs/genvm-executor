@@ -12,6 +12,11 @@ Enabled WASM Features and Proposals
 #. SIMD
 #. Saturating Float to Int Conversions
 #. Tail Call
+#. Reference Types, with ``funcref`` as the only reference type
+
+No other proposal is accepted: a module
+that uses one fails with
+:ref:`gvm-def-str-trie-value-vm-error-invalid-contract-wasm-validating`.
 
 :ref:`gvm-def-det-mode` Additional Limitations
 ----------------------------------------------

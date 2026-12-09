@@ -187,7 +187,7 @@ tokio = { version = "1.54.0", features = [
     "macros",
     "rt",
 ], default-features = false }
-wasm-smith = { path = "third-party/wasm-tools/crates/wasm-smith" }
+wasm-smith = { path = "third-party/wasm-tools/crates/wasm-smith", features = ["wasmparser"] }
 wasmtime = { path = "third-party/wasmtime/crates/wasmtime", default-features = false, features = [
     "async",
 ] }

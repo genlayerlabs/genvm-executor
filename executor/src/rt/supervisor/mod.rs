@@ -141,8 +141,8 @@ pub struct Ctor {
     pub multi_host: host::MultiHost,
     pub record_actions: Vec<String>,
     pub forks: runners::cache::Forks,
-    /// Runs every VM on Winch, registry runners included; debug mode only
-    pub force_winch: bool,
+    /// Runs every VM on this backend instead of choosing one; debug mode only
+    pub force_backend: Option<Backend>,
 }
 
 #[derive(Clone, Debug, genlayer_calldata::Encode)]
@@ -208,10 +208,9 @@ pub struct Supervisor {
     custom_runners: runners::cache::WeakCache,
 
     pub(crate) engines: rt::DetNondet<wasmtime::Engine>,
-    /// `None` when Winch engines could not be created, for example on a host
-    /// that cannot run Winch; every VM then runs on Cranelift
+    /// `None` on a host that cannot run Winch; every VM then runs on Cranelift
     pub(crate) winch_engines: Option<rt::DetNondet<wasmtime::Engine>>,
-    pub(crate) force_winch: bool,
+    pub(crate) force_backend: Option<Backend>,
     pub(crate) host: Arc<host::MultiHost>,
     pub(crate) action_recorder: ActionRecorder,
 }
@@ -247,6 +246,19 @@ const fn get_native_stack_size() -> u32 {
     native_stack_size
 }
 
+/// The wasm proposals every engine accepts and the validator checks against,
+/// the same for both modes and both backends. Floats are accepted in
+/// deterministic mode too, where executing one traps instead
+pub const WASM_FEATURES: wasmparser::WasmFeatures = wasmparser::WasmFeatures::FLOATS
+    .union(wasmparser::WasmFeatures::MUTABLE_GLOBAL)
+    .union(wasmparser::WasmFeatures::SATURATING_FLOAT_TO_INT)
+    .union(wasmparser::WasmFeatures::SIGN_EXTENSION)
+    .union(wasmparser::WasmFeatures::MULTI_VALUE)
+    .union(wasmparser::WasmFeatures::BULK_MEMORY)
+    .union(wasmparser::WasmFeatures::REFERENCE_TYPES)
+    .union(wasmparser::WasmFeatures::SIMD)
+    .union(wasmparser::WasmFeatures::TAIL_CALL);
+
 pub fn create_engines(
     config_base: impl FnOnce(&mut wasmtime::Config) -> anyhow::Result<()>,
 ) -> anyhow::Result<rt::DetNondet<wasmtime::Engine>> {
@@ -255,7 +267,7 @@ pub fn create_engines(
 
 /// Whether Winch compiles every module this host's Cranelift does: on x86_64
 /// its SIMD needs AVX and AVX2, and on aarch64 it lacks part of SIMD
-fn host_runs_winch() -> bool {
+pub fn host_runs_winch() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("avx2")
@@ -273,6 +285,24 @@ pub fn create_winch_engines(
 ) -> anyhow::Result<rt::DetNondet<wasmtime::Engine>> {
     anyhow::ensure!(host_runs_winch(), "Winch needs x86_64 with AVX and AVX2");
     create_engine_pair(config_base, Backend::Winch)
+}
+
+/// Only a host that cannot run Winch falls back to Cranelift; once the host
+/// can, failing to create the engines is fatal
+fn winch_engines_for_host(
+    host_runs_winch: bool,
+    force_backend: Option<Backend>,
+    create: impl FnOnce() -> anyhow::Result<rt::DetNondet<wasmtime::Engine>>,
+) -> anyhow::Result<Option<rt::DetNondet<wasmtime::Engine>>> {
+    if host_runs_winch {
+        return create().context("creating Winch engines").map(Some);
+    }
+    anyhow::ensure!(
+        force_backend != Some(Backend::Winch),
+        "Winch is forced but this host cannot run it: it needs x86_64 with AVX and AVX2"
+    );
+    log_warn!(@operator, needs = "x86_64 with AVX and AVX2"; "this host cannot run Winch, every VM runs on Cranelift");
+    Ok(None)
 }
 
 fn create_engine_pair(
@@ -296,33 +326,25 @@ fn create_engine_pair(
         // one compile is one thread, so its RAM and CPU do not scale with the host
         .parallel_compilation(false)
         .async_stack_size(8 << 20)
-        // memlimiter turns every grow failure into an internal error; these, with
-        // MEMORY64 off below, leave only host-side failures to reach it
+        // memlimiter turns every grow failure into an internal error; this, with
+        // MEMORY64 and custom page sizes outside `WASM_FEATURES`, leaves only
+        // host-side failures to reach it
         .memory_may_move(true)
-        .wasm_custom_page_sizes(false)
         .max_wasm_stack(get_native_stack_size().into_int_comptime())
         .wasm_stack_limits(
             top_limits::WASM_CALL_DEPTH,
             top_limits::WASM_STACK_VALUE_SLOTS,
         );
 
+    // Explicit both ways, so neither the backend nor wasmtime's defaults add
+    // anything
     base_conf
-        .wasm_tail_call(true)
-        .wasm_bulk_memory(true)
-        .wasm_simd(true)
-        .relaxed_simd_deterministic(true)
-        .wasm_relaxed_simd(false);
-
-    use wasmparser::WasmFeatures;
-
-    base_conf
-        .wasm_features(WasmFeatures::BULK_MEMORY, true)
-        .wasm_features(WasmFeatures::SIGN_EXTENSION, true)
-        .wasm_features(WasmFeatures::MUTABLE_GLOBAL, true)
-        .wasm_features(WasmFeatures::MULTI_VALUE, true)
-        //.wasm_features(WasmFeatures::REFERENCE_TYPES, false)
-        .wasm_features(WasmFeatures::SATURATING_FLOAT_TO_INT, true)
-        .wasm_features(WasmFeatures::MEMORY64, false);
+        .wasm_features(
+            wasmparser::WasmFeatures::all().difference(WASM_FEATURES),
+            false,
+        )
+        .wasm_features(WASM_FEATURES, true)
+        .relaxed_simd_deterministic(true);
 
     config_base(&mut base_conf)?;
 
@@ -493,16 +515,9 @@ impl Supervisor {
             Ok(())
         };
         let engines = create_engines(config_base).context("creating wasmtime engines")?;
-        let winch_engines = match create_winch_engines(config_base) {
-            Ok(winch_engines) => Some(winch_engines),
-            Err(e) if ctor.force_winch => {
-                return Err(e.context("Winch is forced but unavailable on this host"));
-            }
-            Err(e) => {
-                log_warn!(@operator, error:ah = e; "Winch is unavailable on this host, every VM runs on Cranelift");
-                None
-            }
-        };
+        let winch_engines = winch_engines_for_host(host_runs_winch(), ctor.force_backend, || {
+            create_engine_pair(config_base, Backend::Winch)
+        })?;
 
         let (sender, receiver) = tokio_mpmc::channel(100);
 
@@ -538,7 +553,7 @@ impl Supervisor {
             host: Arc::new(ctor.multi_host),
             engines,
             winch_engines,
-            force_winch: ctor.force_winch,
+            force_backend: ctor.force_backend,
             action_recorder: ActionRecorder::new(ctor.record_actions),
         });
 
@@ -697,7 +712,7 @@ pub async fn apply_contract_actions(
     } = ctx;
 
     let is_det = vm.vm_base.config_copy.permissions.deterministic;
-    let backend = zelf.backend_for(&linear);
+    let backend = zelf.backend_for(linear.wasm_files().map(|wasm| wasm.runner.runner_id()));
     // The stable line the integration harness greps for, one per VM that runs wasm
     log_info!(backend = backend.as_str(); "wasm backend");
     let mut vm_base = if backend == vm.vm_base.backend {

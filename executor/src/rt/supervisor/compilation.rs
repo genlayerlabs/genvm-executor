@@ -7,6 +7,7 @@ use genlayer_sdk::abi;
 use wiggle::error::Context as _;
 
 use crate::{caching, rt, runners};
+use genvm_common::internal_constants::top_limits;
 use genvm_common::*;
 
 /// Runs CPU-bound or blocking `f` off the async workers, resuming its panic
@@ -22,23 +23,37 @@ async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static)
 }
 
 impl super::Supervisor {
-    fn validate_wasm(engine: &wasmtime::Engine, wasm: &[u8]) -> wasmtime::Result<()> {
-        use wasmparser::*;
+    fn validate_wasm(wasm: &[u8]) -> wasmtime::Result<()> {
+        wasmparser::Validator::new_with_features(super::WASM_FEATURES)
+            .validate_all(wasm)
+            .with_context(|| {
+                format!(
+                    "validating {}",
+                    String::from_utf8_lossy(&wasm[..10.min(wasm.len())])
+                )
+            })?;
 
-        let add_features = WasmFeatures::REFERENCE_TYPES.bits() | WasmFeatures::FLOATS.bits();
-        let features = engine.config().get_features().bits() | add_features;
+        Ok(())
+    }
 
-        wasmparser::Validator::new_with_features(
-            WasmFeatures::from_bits(features).expect("invalid wasm feature bits"),
-        )
-        .validate_all(wasm)
-        .with_context(|| {
-            format!(
-                "validating {}",
-                String::from_utf8_lossy(&wasm[..10.min(wasm.len())])
+    /// Everything that rejects a module as invalid, for each backend alike and
+    /// before any compiler runs: the pinned features and the value-slot limit
+    /// on each function
+    pub fn check_before_compiling(engine: &wasmtime::Engine, wasm: &[u8]) -> wasmtime::Result<()> {
+        let validating = || abi::consts::VmError::invalid_contract().wasm().validating();
+        Self::validate_wasm(wasm).map_err(|e| rt::errors::Error::wrap(validating(), e))?;
+
+        let slots = engine.max_function_value_stack_slots(wasm)?;
+        if slots > top_limits::WASM_STACK_VALUE_SLOTS {
+            return Err(rt::errors::Error::wrap(
+                validating(),
+                anyhow::anyhow!(
+                    "a function takes {slots} value-stack slots, more than the limit of {}",
+                    top_limits::WASM_STACK_VALUE_SLOTS
+                ),
             )
-        })?;
-
+            .into());
+        }
         Ok(())
     }
 
@@ -67,13 +82,7 @@ impl super::Supervisor {
         debug_path: &str,
         is_det: bool,
     ) -> wasmtime::Result<wasmtime::Module> {
-        if let Err(validate) = Self::validate_wasm(engine, wasm) {
-            return Err(rt::errors::Error::wrap(
-                abi::consts::VmError::invalid_contract().wasm().validating(),
-                validate,
-            )
-            .into());
-        }
+        Self::check_before_compiling(engine, wasm)?;
 
         let start_time = std::time::Instant::now();
         let module = wasmtime::CodeBuilder::new(engine)
@@ -89,12 +98,13 @@ impl super::Supervisor {
     }
 
     /// Deserializes the module that `genvm precompile` wrote for `path` of
-    /// `current` in the given mode, or `None` when there is none
+    /// `current` in the given mode and backend, or `None` when there is none
     async fn load_precompiled(
         &self,
         current: symbol_table::GlobalSymbol,
         path: &str,
         is_det: bool,
+        backend: super::Backend,
     ) -> anyhow::Result<Option<wasmtime::Module>> {
         let Some((id, hash)) = runners::verify_runner(current.as_str()) else {
             return Ok(None);
@@ -118,13 +128,13 @@ impl super::Supervisor {
         let mut module_path = cache_dir.join(caching::PRECOMPILE_DIR_NAME);
         runners::append_runner_subpath(id, hash, &mut module_path);
         module_path.push(caching::path_in_zip_to_hash(path));
-        module_path.set_extension(caching::DET_NON_DET_PRECOMPILED_SUFFIX.get(is_det));
+        module_path.set_extension(caching::precompiled_suffix(backend, is_det));
 
         if !module_path.exists() {
             return Ok(None);
         }
 
-        let engine = self.engines.get(is_det).clone();
+        let engine = self.engines_for(backend).get(is_det).clone();
         let file = module_path.clone();
         let module =
             run_blocking(move || unsafe { wasmtime::Module::deserialize_file(&engine, &file) })
@@ -144,8 +154,7 @@ impl super::Supervisor {
     }
 
     /// The module for `path` of `current` in the given mode and backend: cached,
-    /// precompiled or compiled from `contents`, in this order. Precompiled
-    /// artifacts are Cranelift code, so a Winch module is always compiled
+    /// precompiled for this backend or compiled from `contents`, in this order
     pub(crate) async fn get_wasm_module(
         &self,
         contents: bytes::Bytes,
@@ -163,13 +172,11 @@ impl super::Supervisor {
         let module = cache
             .get(is_det)
             .get_or_create(wasm_key, || async {
-                if backend == super::Backend::Cranelift {
-                    match self.load_precompiled(current, path, is_det).await {
-                        Ok(Some(loaded)) => return Ok(loaded),
-                        Ok(None) => {}
-                        Err(e) => {
-                            log_error!(@operator, path:? = path, is_det = is_det, error:ah = e; "failed to load precompiled wasm module, recompiling");
-                        }
+                match self.load_precompiled(current, path, is_det, backend).await {
+                    Ok(Some(loaded)) => return Ok(loaded),
+                    Ok(None) => {}
+                    Err(e) => {
+                        log_error!(@operator, path:? = path, is_det = is_det, backend = backend.as_str(), error:ah = e; "failed to load precompiled wasm module, recompiling");
                     }
                 }
 
@@ -237,18 +244,21 @@ impl super::Supervisor {
         }
     }
 
-    /// The backend of a VM that instantiates `linear`: Cranelift when every
-    /// module belongs to a registry runner, which `genvm precompile` covers, and
-    /// Winch, whose compile time is linear in the module, as soon as one does
-    /// not. Execution results never depend on it
-    pub(super) fn backend_for(&self, linear: &super::actions::LinearActions) -> super::Backend {
-        if self.winch_engines.is_none() {
-            return super::Backend::Cranelift;
+    /// The backend of a VM whose modules come from `module_runners`: Cranelift
+    /// when every one is a registry runner, which `genvm precompile` covers,
+    /// and Winch, whose compile time is linear in the module, as soon as one is
+    /// not. Deterministic-mode results never depend on it; in non-deterministic
+    /// mode the NaN payloads of float operations may, as non-deterministic
+    /// outputs are judged by the equivalence principle
+    pub(super) fn backend_for(
+        &self,
+        mut module_runners: impl Iterator<Item = symbol_table::GlobalSymbol>,
+    ) -> super::Backend {
+        if let Some(forced) = self.force_backend {
+            return forced;
         }
-        if self.force_winch
-            || linear
-                .wasm_files()
-                .any(|wasm| !self.is_registry_runner(wasm.runner.runner_id()))
+        if self.winch_engines.is_some()
+            && module_runners.any(|runner| !self.is_registry_runner(runner))
         {
             return super::Backend::Winch;
         }

@@ -21,12 +21,13 @@ def integration():
 		``save-hashes`` — track committed ``.hash`` goldens for this executor
 		line. When false the goldens are neither compared nor created, but the
 		leader-vs-validator/sync comparison still runs.
-		``force-winch-variant`` — run every case once more with every wasm VM
-		forced onto Winch, against the same goldens and hashes.
+		``forced-backend-variants`` — run every case twice more, with every
+		wasm VM forced onto Winch and onto Cranelift, against the same goldens
+		and hashes.
 	"""
 	return {
 		'save-hashes': True,
-		'force-winch-variant': True,
+		'forced-backend-variants': True,
 	}
 
 

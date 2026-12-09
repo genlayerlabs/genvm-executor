@@ -1,4 +1,5 @@
 use anyhow::Context as _;
+use genvm::rt::supervisor::{self, Backend};
 use genvm::{caching, config, runners, wasmtime_to_anyhow};
 
 use genvm_common::*;
@@ -69,6 +70,11 @@ fn compile_single_file_single_mode(
     path_in_runner: &str,
 ) -> anyhow::Result<()> {
     let time_start = std::time::Instant::now();
+    // A loaded artifact is not checked again, so it must pass what a compile
+    // at runtime would
+    supervisor::Supervisor::check_before_compiling(engine, wasm_data)
+        .map_err(wasmtime_to_anyhow)
+        .with_context(|| "checking")?;
     let precompiled = engine
         .precompile_module(wasm_data)
         .map_err(wasmtime_to_anyhow)
@@ -94,7 +100,7 @@ fn compile_single_file_single_mode(
 
 fn compile_single_file(
     precompile_dir: &std::path::Path,
-    engines: &genvm::rt::DetNondet<wasmtime::Engine>,
+    engines: &[(Backend, genvm::rt::DetNondet<wasmtime::Engine>)],
     runners_dir: &std::path::Path,
     zip_path: &std::path::Path,
 ) -> anyhow::Result<()> {
@@ -130,29 +136,20 @@ fn compile_single_file(
         let entry_name_hash = caching::path_in_zip_to_hash(entry_name);
         let result_file = result_dir_path.join(entry_name_hash);
 
-        compile_single_file_single_mode(
-            result_file
-                .with_extension(caching::DET_NON_DET_PRECOMPILED_SUFFIX.det)
-                .as_path(),
-            &engines.det,
-            contents.as_ref(),
-            caching::DET_NON_DET_PRECOMPILED_SUFFIX.det,
-            zip_path,
-            entry_name,
-        )
-        .with_context(|| format!("processing det {entry_name}"))?;
-
-        compile_single_file_single_mode(
-            result_file
-                .with_extension(caching::DET_NON_DET_PRECOMPILED_SUFFIX.non_det)
-                .as_path(),
-            &engines.non_det,
-            contents.as_ref(),
-            caching::DET_NON_DET_PRECOMPILED_SUFFIX.non_det,
-            zip_path,
-            entry_name,
-        )
-        .with_context(|| format!("processing non-det {entry_name}"))?;
+        for (backend, engines) in engines {
+            for is_det in [true, false] {
+                let suffix = caching::precompiled_suffix(*backend, is_det);
+                compile_single_file_single_mode(
+                    result_file.with_extension(suffix).as_path(),
+                    engines.get(is_det),
+                    contents.as_ref(),
+                    suffix,
+                    zip_path,
+                    entry_name,
+                )
+                .with_context(|| format!("processing {suffix} {entry_name}"))?;
+            }
+        }
     }
     Ok(())
 }
@@ -187,11 +184,24 @@ pub fn run(config: &config::Config) -> anyhow::Result<()> {
 
     log_info!(cache_dir:? = cache_dir, precompile_dir:? = precompile_dir, registry_dir:? = registry_dir; "information");
 
-    let engines = genvm::rt::supervisor::create_engines(|conf| {
-        conf.cranelift_opt_level(wasmtime::OptLevel::Speed)
-            .parallel_compilation(true);
-        Ok(())
-    })?;
+    let mut engines = vec![(
+        Backend::Cranelift,
+        supervisor::create_engines(|conf| {
+            conf.cranelift_opt_level(wasmtime::OptLevel::Speed)
+                .parallel_compilation(true);
+            Ok(())
+        })?,
+    )];
+    // A host that cannot run Winch never picks it, so it needs no artifacts
+    if supervisor::host_runs_winch() {
+        engines.push((
+            Backend::Winch,
+            supervisor::create_winch_engines(|conf| {
+                conf.parallel_compilation(true);
+                Ok(())
+            })?,
+        ));
+    }
 
     let registry = runners::cache::read_registry(&registry_dir.join("all.json"))?;
 

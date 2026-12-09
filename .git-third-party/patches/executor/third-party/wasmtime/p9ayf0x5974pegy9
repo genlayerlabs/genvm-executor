@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kp2pml30 <kp2pml30@gmail.com>
+Date: Wed, 9 Dec 2026 15:41:49 +0900
+Subject: [PATCH] =?UTF-8?q?feat(wasm):=20count=20value-stack=20slots=20of?=
+ =?UTF-8?q?=20a=20module=20before=20compiling=20it=20=E2=9C=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ crates/wasmtime/src/compile.rs       |  1 +
+ crates/wasmtime/src/compile/genvm.rs | 50 ++++++++++++++++++++++++++++
+ 2 files changed, 51 insertions(+)
+ create mode 100644 crates/wasmtime/src/compile/genvm.rs
+
+diff --git a/crates/wasmtime/src/compile.rs b/crates/wasmtime/src/compile.rs
+index 077f475..5571a58 100644
+--- a/crates/wasmtime/src/compile.rs
++++ b/crates/wasmtime/src/compile.rs
+@@ -37,6 +37,7 @@ use wasmtime_environ::{
+ #[cfg(feature = "component-model")]
+ use wasmtime_environ::{WasmChecksum, component::Translator};
+ 
++mod genvm;
+ mod stratify;
+ 
+ mod code_builder;
+diff --git a/crates/wasmtime/src/compile/genvm.rs b/crates/wasmtime/src/compile/genvm.rs
+new file mode 100644
+index 0000000..95ed456
+--- /dev/null
++++ b/crates/wasmtime/src/compile/genvm.rs
+@@ -0,0 +1,50 @@
++use crate::Engine;
++use crate::prelude::*;
++use wasmtime_environ::{ModuleEnvironment, ModuleTypesBuilder, StaticModuleIndex};
++
++impl Engine {
++    /// The most value-stack slots one defined function of `wasm` takes on
++    /// entry, as both compilers charge it, so that a function over the limit
++    /// can be rejected before compiling. Validates `wasm` on the way
++    pub fn max_function_value_stack_slots(&self, wasm: &[u8]) -> Result<u32> {
++        let mut parser = wasmparser::Parser::new(0);
++        let mut validator = wasmparser::Validator::new_with_features(self.features());
++        parser.set_features(*validator.features());
++        let mut types = ModuleTypesBuilder::new(&validator);
++        let mut translation = ModuleEnvironment::new(
++            self.tunables(),
++            &mut validator,
++            &mut types,
++            StaticModuleIndex::from_u32(0),
++        )
++        .translate(parser, wasm)
++        .context("failed to parse WebAssembly module")?;
++
++        let mut max = 0;
++        for (def_index, input) in core::mem::take(&mut translation.function_body_inputs) {
++            let index = translation.module.func_index(def_index);
++            let sig = translation.module.functions[index]
++                .signature
++                .unwrap_module_type_index();
++            let num_results = types[sig].unwrap_func().results().len();
++
++            let mut func_validator = input.validator.into_validator(Default::default());
++            let mut body = input.body.get_binary_reader();
++            for _ in 0..body.read_var_u32()? {
++                let position = body.original_position();
++                let count = body.read_var_u32()?;
++                let ty = body.read()?;
++                func_validator.define_locals(position, count, ty)?;
++            }
++            let slots = wasmtime_environ::function_value_stack_slots(
++                &translation.module,
++                func_validator,
++                body,
++                num_results,
++                self.tunables().floats_enabled,
++            )?;
++            max = max.max(slots);
++        }
++        Ok(max)
++    }
++}

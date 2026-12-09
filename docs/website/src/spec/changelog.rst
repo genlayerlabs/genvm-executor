@@ -193,3 +193,7 @@ Breaking
    before it is validated. See :doc:`02-execution-environment/01-wasm`
 #. Every instantiation of user WASM consumes its
    :ref:`compilation charge <gvm-def-wasm-compile-charge>`
+#. A function whose value size exceeds
+   :ref:`gvm-def-consts-value-top-limits-wasm-stack-value-slots` fails with
+   :ref:`gvm-def-str-trie-value-vm-error-invalid-contract-wasm-validating` when
+   its module is compiled; it previously compiled and trapped on every call

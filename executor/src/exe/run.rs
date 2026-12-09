@@ -102,15 +102,27 @@ pub struct Args {
     #[clap(
         long,
         default_value_t = false,
+        conflicts_with = "force_cranelift",
         help = "run every wasm VM on Winch, registry runners included; needs a debug mode"
     )]
     force_winch: bool,
+    #[clap(
+        long,
+        default_value_t = false,
+        help = "run every wasm VM on Cranelift, user wasm included; needs a debug mode"
+    )]
+    force_cranelift: bool,
 }
 
 pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
+    let force_backend = match (args.force_winch, args.force_cranelift) {
+        (true, _) => Some(rt::supervisor::Backend::Winch),
+        (_, true) => Some(rt::supervisor::Backend::Cranelift),
+        (false, false) => None,
+    };
     anyhow::ensure!(
-        !args.force_winch || args.debug_mode != genvm_common::DebugMode::Disabled,
-        "--force-winch needs a debug mode"
+        force_backend.is_none() || args.debug_mode != genvm_common::DebugMode::Disabled,
+        "--force-winch and --force-cranelift need a debug mode"
     );
     let forks = if args.forks.is_empty() {
         genvm::runners::cache::Forks::new()
@@ -421,7 +433,7 @@ pub fn handle(args: Args, mut config: config::Config) -> Result<()> {
             memory_limit: execution_data.nested.as_ref().map(|n| n.memory_limit),
             can_write_storage,
             forks,
-            force_winch: args.force_winch,
+            force_backend,
         },
         host_data,
         shared_data,

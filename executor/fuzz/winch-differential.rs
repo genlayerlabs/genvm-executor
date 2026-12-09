@@ -1,6 +1,7 @@
 //! Compiles a wasm-smith module with Cranelift and with Winch under GenVM's
 //! engine configs, runs every export in both modes and requires identical
-//! outcomes. Non-deterministic mode may differ only in NaN payloads.
+//! outcomes. Non-deterministic mode may differ only in NaN payloads, see
+//! [`value`].
 
 use genvm::rt::{supervisor, DetNondet};
 use std::sync::LazyLock;
@@ -27,26 +28,43 @@ static ENGINES: LazyLock<Engines> = LazyLock::new(|| {
 const WINCH_COMPILE_BUDGET: Duration = Duration::from_secs(5);
 
 fn smith_config(u: &mut arbitrary::Unstructured) -> arbitrary::Result<wasm_smith::Config> {
+    use wasmparser::WasmFeatures as F;
+    let pinned = |feature| supervisor::WASM_FEATURES.contains(feature);
     let mut config = wasm_smith::Config {
         max_imports: 0,
-        max_memories: 1,
+        max_memories: if pinned(F::MULTI_MEMORY) { 2 } else { 1 },
         max_tables: 2,
         max_memory32_bytes: 16 << 16,
         max_table_elements: 1000,
         max_funcs: 20,
         max_instructions: 1000,
-        memory64_enabled: false,
-        threads_enabled: false,
-        shared_everything_threads_enabled: false,
-        exceptions_enabled: false,
-        gc_enabled: false,
-        relaxed_simd_enabled: false,
-        custom_page_sizes_enabled: false,
-        wide_arithmetic_enabled: false,
+        saturating_float_to_int_enabled: pinned(F::SATURATING_FLOAT_TO_INT),
+        sign_extension_ops_enabled: pinned(F::SIGN_EXTENSION),
+        reference_types_enabled: pinned(F::REFERENCE_TYPES),
+        multi_value_enabled: pinned(F::MULTI_VALUE),
+        bulk_memory_enabled: pinned(F::BULK_MEMORY),
+        simd_enabled: pinned(F::SIMD),
+        relaxed_simd_enabled: pinned(F::RELAXED_SIMD),
+        tail_call_enabled: pinned(F::TAIL_CALL),
+        extended_const_enabled: pinned(F::EXTENDED_CONST),
+        memory64_enabled: pinned(F::MEMORY64),
+        threads_enabled: pinned(F::THREADS),
+        shared_everything_threads_enabled: pinned(F::SHARED_EVERYTHING_THREADS),
+        exceptions_enabled: pinned(F::EXCEPTIONS),
+        gc_enabled: pinned(F::GC),
+        custom_page_sizes_enabled: pinned(F::CUSTOM_PAGE_SIZES),
+        wide_arithmetic_enabled: pinned(F::WIDE_ARITHMETIC),
+        custom_descriptors_enabled: pinned(F::CUSTOM_DESCRIPTORS),
         export_everything: true,
         canonicalize_nans: false,
         ..Default::default()
     };
+    // Generates exactly what the engines accept; `GC_TYPES` is part of
+    // wasm-smith's baseline but the gc proposal stays off
+    assert_eq!(
+        config.features().difference(F::GC_TYPES),
+        supervisor::WASM_FEATURES
+    );
     // The C6 shape: few functions with very wide block types
     if u.arbitrary::<u8>()? < 16 {
         config.max_type_size = 100_000;
@@ -67,6 +85,9 @@ enum Value {
     Ref(bool),
 }
 
+/// Masks NaN payloads in non-deterministic mode: there the backends may pick
+/// different ones, which is accepted because non-deterministic outputs are
+/// judged by the equivalence principle, never compared bit for bit
 fn value(v: &wasmtime::Val, det: bool) -> Value {
     let canon_f32 = |bits: u32| {
         if !det && f32::from_bits(bits).is_nan() {

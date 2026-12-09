@@ -13,7 +13,6 @@ mod linearize;
 mod resolve;
 mod run;
 
-pub(super) use linearize::LinearActions;
 pub(crate) use resolve::resolve_runner_id;
 use resolve::{Resolved, ResolvedKind};
 

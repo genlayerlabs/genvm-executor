@@ -2378,6 +2378,7 @@ dependencies = [
  "arbitrary",
  "flagset",
  "wasm-encoder",
+ "wasmparser",
 ]
 
 [[package]]

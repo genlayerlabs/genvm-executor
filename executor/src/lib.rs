@@ -102,8 +102,8 @@ pub struct CreateSupervisorNamedArgs {
     /// route the run arrived by -- decides whether they are read.
     pub can_write_storage: bool,
     pub forks: runners::cache::Forks,
-    /// Runs every VM on Winch; the caller allows it in debug mode only
-    pub force_winch: bool,
+    /// Runs every VM on this backend; the caller allows it in debug mode only
+    pub force_backend: Option<rt::supervisor::Backend>,
 }
 
 pub struct ExecutionContext {
@@ -226,7 +226,7 @@ pub fn create_supervisor(
         multi_host,
         record_actions: named.record_actions,
         forks: named.forks,
-        force_winch: named.force_winch,
+        force_backend: named.force_backend,
     };
 
     Ok(ExecutionContext {

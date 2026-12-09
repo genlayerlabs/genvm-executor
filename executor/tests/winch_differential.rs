@@ -1,5 +1,7 @@
-//! A module must behave identically whether Cranelift or Winch compiled it:
-//! same results, traps, backtrace function indices and memory fingerprints.
+//! In deterministic mode a module must behave identically whether Cranelift or
+//! Winch compiled it: same results, traps, backtrace function indices and
+//! memory fingerprints. Non-deterministic mode may differ in the NaN payloads of
+//! float operations, which is accepted, so the modules here produce no NaN.
 
 use genvm::rt::{supervisor, DetNondet};
 

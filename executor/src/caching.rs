@@ -25,6 +25,20 @@ pub const DET_NON_DET_PRECOMPILED_SUFFIX: crate::rt::DetNondet<&str> = crate::rt
     non_det: "non-det",
 };
 
+pub const WINCH_PRECOMPILED_SUFFIX: crate::rt::DetNondet<&str> = crate::rt::DetNondet {
+    det: "winch-det",
+    non_det: "winch-non-det",
+};
+
+/// The extension of a precompiled module, which sits next to the other
+/// backend's and mode's artifacts of the same file
+pub fn precompiled_suffix(backend: crate::rt::supervisor::Backend, is_det: bool) -> &'static str {
+    match backend {
+        crate::rt::supervisor::Backend::Cranelift => DET_NON_DET_PRECOMPILED_SUFFIX.get(is_det),
+        crate::rt::supervisor::Backend::Winch => WINCH_PRECOMPILED_SUFFIX.get(is_det),
+    }
+}
+
 pub fn path_in_zip_to_hash(path: &str) -> String {
     use sha3::digest::FixedOutput;
     use sha3::{Digest, Sha3_224};
