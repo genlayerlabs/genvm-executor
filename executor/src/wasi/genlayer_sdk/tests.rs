@@ -1061,6 +1061,53 @@ impl EmissionTestContext {
         )
     }
 
+    /// Installs each `(name, hash byte, runner.json)` as a runner of an active fork
+    pub(crate) fn with_runners(
+        debug_mode: genvm_common::DebugMode,
+        runners: &[(&str, u8, &str)],
+    ) -> Self {
+        let registry = runners
+            .iter()
+            .map(|(name, byte, _)| {
+                let hash = runner_hash(*byte);
+                format!(
+                    r#""{name}": {{"latest": "{hash}", "versions": {{"{hash}": {{"forks": "{LINE_FORK}"}}}}}}"#
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let test = Self::build_with_mode(
+            u32::MAX,
+            100,
+            emission_fees(),
+            U256::MAX,
+            &format!("{{{registry}}}"),
+            crate::runners::cache::parse_forks(LINE_FORK, ',').unwrap(),
+            (rt::RunMode::Leader, None),
+            debug_mode,
+        );
+        for (name, byte, runner_json) in runners {
+            let path = runner_archive_path(&test._root, name, &runner_hash(*byte));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &path,
+                runner_zip(&[("runner.json", runner_json.as_bytes())]),
+            )
+            .unwrap();
+        }
+        test
+    }
+
+    /// Spawns a VM over `context.data`; the guard keeps its host and runners alive
+    pub(crate) async fn spawn_vm(self) -> (rt::vm::VM<()>, impl Sized) {
+        let supervisor = self.context.data.supervisor.clone();
+        let vm = rt::supervisor::spawn(&supervisor, Box::new(self.context.data))
+            .await
+            .ok()
+            .expect("spawning a test VM");
+        (vm, (self._host_peer, self._root))
+    }
+
     fn build(
         memory_limit: u32,
         fee_total: u64,
@@ -1077,6 +1124,7 @@ impl EmissionTestContext {
             registry,
             forks,
             (rt::RunMode::Leader, None),
+            genvm_common::DebugMode::Disabled,
         )
     }
 
@@ -1089,6 +1137,7 @@ impl EmissionTestContext {
             "{}",
             Default::default(),
             (run_mode, Some(vec![proposal])),
+            genvm_common::DebugMode::Disabled,
         )
     }
 
@@ -1100,6 +1149,7 @@ impl EmissionTestContext {
         registry: &str,
         forks: crate::runners::cache::Forks,
         (run_mode, leader_nondet_results): (rt::RunMode, Option<Vec<bytes::Bytes>>),
+        debug_mode: genvm_common::DebugMode,
     ) -> Self {
         let root = TestDir::new();
         let runners_dir = root.join("runners");
@@ -1112,7 +1162,7 @@ impl EmissionTestContext {
             allow_two_workers: true,
             run_mode,
             genvm_id: genvm_modules_interfaces::GenVMId(0),
-            debug_mode: genvm_common::DebugMode::Disabled,
+            debug_mode,
             metrics: crate::Metrics {
                 hosts: vec![Default::default()].into_boxed_slice(),
                 ..Default::default()
@@ -3911,25 +3961,46 @@ const INIT_RUNNER: &str = "base";
 const INIT_DEPENDENCY: &str = "dep";
 
 /// Imports a function nothing provides
+///
+/// ```wat
+/// (module (import "nope" "nope" (func)))
+/// ```
 const WASM_UNKNOWN_IMPORT: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x0d,
     0x01, 0x04, b'n', b'o', b'p', b'e', 0x04, b'n', b'o', b'p', b'e', 0x00, 0x00,
 ];
 
 /// Its start function is `unreachable`
+///
+/// ```wat
+/// (module (func unreachable) (start 0))
+/// ```
 const WASM_START_TRAPS: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
     0x01, 0x00, 0x08, 0x01, 0x00, 0x0a, 0x05, 0x01, 0x03, 0x00, 0x00, 0x0b,
 ];
 
 /// Starts with 1024 pages of memory
+///
+/// ```wat
+/// (module (memory 1024))
+/// ```
 const WASM_LARGE_MEMORY: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x05, 0x04, 0x01, 0x00, 0x80, 0x08,
 ];
 
+/// `(module)`
 const WASM_UNNAMED: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
 
 /// Its start function returns via `proc_exit(0)`
+///
+/// ```wat
+/// (module
+///   (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
+///   (memory (export "memory") 1)
+///   (func (call 0 (i32.const 0)))
+///   (start 1))
+/// ```
 const WASM_START_RETURNS: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60,
     0x00, 0x00, 0x02, 0x24, 0x01, 0x16, b'w', b'a', b's', b'i', b'_', b's', b'n', b'a', b'p', b's',
@@ -3940,6 +4011,13 @@ const WASM_START_RETURNS: &[u8] = &[
 ];
 
 /// Named `m`, its `_initialize` returns via `proc_exit(0)`
+///
+/// ```wat
+/// (module $m
+///   (import "wasi_snapshot_preview1" "proc_exit" (func (param i32)))
+///   (memory (export "memory") 1)
+///   (func (export "_initialize") (call 0 (i32.const 0))))
+/// ```
 const WASM_INITIALIZE_RETURNS: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x60, 0x01, 0x7f, 0x00, 0x60,
     0x00, 0x00, 0x02, 0x24, 0x01, 0x16, b'w', b'a', b's', b'i', b'_', b's', b'n', b'a', b'p', b's',
@@ -3951,6 +4029,10 @@ const WASM_INITIALIZE_RETURNS: &[u8] = &[
 ];
 
 /// Named `m`, exports an empty function `f`
+///
+/// ```wat
+/// (module $m (func (export "f")))
+/// ```
 const WASM_NAMED: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02,
     0x01, 0x00, 0x07, 0x05, 0x01, 0x01, b'f', 0x00, 0x00, 0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, 0x00,
@@ -3958,6 +4040,10 @@ const WASM_NAMED: &[u8] = &[
 ];
 
 /// [`WASM_UNKNOWN_IMPORT`] named `m`
+///
+/// ```wat
+/// (module $m (import "nope" "nope" (func)))
+/// ```
 const WASM_NAMED_UNKNOWN_IMPORT: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x02, 0x0d,
     0x01, 0x04, b'n', b'o', b'p', b'e', 0x04, b'n', b'o', b'p', b'e', 0x00, 0x00, 0x00, 0x09, 0x04,
@@ -3965,6 +4051,23 @@ const WASM_NAMED_UNKNOWN_IMPORT: &[u8] = &[
 ];
 
 /// Named `m`, its `_initialize` returns via `proc_exit(0)` unless it sees exactly 1 argument and 1 environment variable
+///
+/// ```wat
+/// (module
+///   (import "wasi_snapshot_preview1" "args_sizes_get" (func (param i32 i32) (result i32))) ;; 0 args
+///   (import "wasi_snapshot_preview1" "environ_sizes_get" (func (param i32 i32) (result i32))) ;; 1 env
+///   (import "wasi_snapshot_preview1" "proc_exit" (func (param i32))) ;; 2 exit
+///   (memory (export "memory") 1)
+///   (func (export "_initialize") ;; 3 check
+///     (drop (call 0 (i32.const 0) (i32.const 4)))
+///     (drop (call 1 (i32.const 8) (i32.const 12)))
+///     (if (i32.or
+///           (i32.ne (i32.load (i32.const 0)) (i32.const 1))
+///           (i32.ne (i32.load (i32.const 8)) (i32.const 1)))
+///       (then (call 2 (i32.const 0)))))
+///   ;; module `m`, the function names above, empty local names
+///   (@custom "name" "\00\02\01m\01\19\04\00\04args\01\03env\02\04exit\03\05check\02\09\04\00\00\01\00\02\00\03\00"))
+/// ```
 const WASM_INITIALIZE_EXPECTS_1_ARG_1_ENV: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x03, 0x60, 0x02, 0x7f, 0x7f, 0x01,
     0x7f, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, 0x02, 0x77, 0x03, 0x16, 0x77, 0x61, 0x73, 0x69,
@@ -3987,6 +4090,25 @@ const WASM_INITIALIZE_EXPECTS_1_ARG_1_ENV: &[u8] = &[
 ];
 
 /// Its start function returns via `proc_exit(0)` if it sees other than 2 arguments and 2 environment variables, and is `unreachable` otherwise
+///
+/// ```wat
+/// (module
+///   (import "wasi_snapshot_preview1" "args_sizes_get" (func (param i32 i32) (result i32))) ;; 0 args
+///   (import "wasi_snapshot_preview1" "environ_sizes_get" (func (param i32 i32) (result i32))) ;; 1 env
+///   (import "wasi_snapshot_preview1" "proc_exit" (func (param i32))) ;; 2 exit
+///   (memory (export "memory") 1)
+///   (func ;; 3 check
+///     (drop (call 0 (i32.const 0) (i32.const 4)))
+///     (drop (call 1 (i32.const 8) (i32.const 12)))
+///     (if (i32.or
+///           (i32.ne (i32.load (i32.const 0)) (i32.const 2))
+///           (i32.ne (i32.load (i32.const 8)) (i32.const 2)))
+///       (then (call 2 (i32.const 0))))
+///     unreachable)
+///   (start 3)
+///   ;; module `m`, the function names above, empty local names
+///   (@custom "name" "\00\02\01m\01\19\04\00\04args\01\03env\02\04exit\03\05check\02\09\04\00\00\01\00\02\00\03\00"))
+/// ```
 const WASM_START_EXPECTS_2_ARGS_2_ENV: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x0e, 0x03, 0x60, 0x02, 0x7f, 0x7f, 0x01,
     0x7f, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00, 0x00, 0x02, 0x77, 0x03, 0x16, 0x77, 0x61, 0x73, 0x69,
@@ -4008,6 +4130,23 @@ const WASM_START_EXPECTS_2_ARGS_2_ENV: &[u8] = &[
 ];
 
 /// Named `m`, its `_initialize` returns via `proc_exit(0)` unless `gl_call` fails with `forbidden` and `storage_read` succeeds
+///
+/// ```wat
+/// (module
+///   (import "genlayer_sdk" "gl_call" (func (param i32 i32 i32) (result i32))) ;; 0 gl
+///   (import "genlayer_sdk" "storage_read" (func (param i32 i32 i32 i32) (result i32))) ;; 1 sr
+///   (import "wasi_snapshot_preview1" "proc_exit" (func (param i32))) ;; 2 exit
+///   (memory (export "memory") 1)
+///   (func (export "_initialize") ;; 3 init
+///     (if (i32.ne (call 0 (i32.const 0) (i32.const 0) (i32.const 64)) (i32.const 6))
+///       (then (call 2 (i32.const 0))))
+///     (if (i32.ne
+///           (call 1 (i32.const 128) (i32.const 0) (i32.const 192) (i32.const 1))
+///           (i32.const 0))
+///       (then (call 2 (i32.const 0)))))
+///   ;; module `m`, the function names above, empty local names
+///   (@custom "name" "\00\02\01m\01\15\04\00\02gl\01\02sr\02\04exit\03\04init\02\09\04\00\00\01\00\02\00\03\00"))
+/// ```
 const WASM_INITIALIZE_EXPECTS_GL_CALL_FORBIDDEN: &[u8] = &[
     0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x17, 0x04, 0x60, 0x03, 0x7f, 0x7f, 0x7f,
     0x01, 0x7f, 0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f, 0x60, 0x01, 0x7f, 0x00, 0x60, 0x00,
@@ -4026,6 +4165,23 @@ const WASM_INITIALIZE_EXPECTS_GL_CALL_FORBIDDEN: &[u8] = &[
     0x73, 0x72, 0x02, 0x04, 0x65, 0x78, 0x69, 0x74, 0x03, 0x04, 0x69, 0x6e, 0x69, 0x74, 0x02, 0x09,
     0x04, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00,
 ];
+
+/// [`WASM_INITIALIZE_EXPECTS_GL_CALL_FORBIDDEN`] with the probe as its start function
+const WAT_START_EXPECTS_GL_CALL_FORBIDDEN: &str = r#"
+(module $m
+  (import "genlayer_sdk" "gl_call" (func $gl (param i32 i32 i32) (result i32)))
+  (import "genlayer_sdk" "storage_read" (func $sr (param i32 i32 i32 i32) (result i32)))
+  (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+  (memory (export "memory") 1)
+  (func $init
+    (if (i32.ne (call $gl (i32.const 0) (i32.const 0) (i32.const 64)) (i32.const 6))
+      (then (call $exit (i32.const 0))))
+    (if (i32.ne
+          (call $sr (i32.const 128) (i32.const 0) (i32.const 192) (i32.const 1))
+          (i32.const 0))
+      (then (call $exit (i32.const 0)))))
+  (start $init))
+"#;
 
 fn runner_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut writer = genvm_stored_zip::Writer::new();
@@ -4199,6 +4355,21 @@ async fn init_link_wasm_gl_call_is_forbidden() {
                 br#"{"Seq": [{"LinkWasm": "lib.wasm"}, {"StartWasm": "main.wasm"}]}"#,
             ),
             ("lib.wasm", WASM_INITIALIZE_EXPECTS_GL_CALL_FORBIDDEN),
+            ("main.wasm", WASM_START_TRAPS),
+        ],
+        |_| {},
+    )
+    .await;
+    assert_vm_error(res, public_abi::VmError::wasm_trap().unreachable());
+}
+
+#[tokio::test]
+async fn init_link_wasm_start_function_gl_call_is_forbidden() {
+    let lib = wat::parse_str(WAT_START_EXPECTS_GL_CALL_FORBIDDEN).unwrap();
+    let res = init_outcome(
+        &[
+            ("runner.json", LINK_LIB_THEN_START),
+            ("lib.wasm", &lib),
             ("main.wasm", WASM_START_TRAPS),
         ],
         |_| {},
