@@ -266,13 +266,17 @@ pub fn create_engines(
 }
 
 /// Whether Winch compiles every module this host's Cranelift does: on x86_64
-/// its SIMD needs AVX and AVX2, and on aarch64 it lacks part of SIMD
+/// its SIMD needs AVX, on aarch64 it covers all of `WASM_FEATURES`
 pub fn host_runs_winch() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::is_x86_feature_detected!("avx") && std::is_x86_feature_detected!("avx2")
+        std::is_x86_feature_detected!("avx")
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         false
     }
@@ -283,7 +287,7 @@ pub fn host_runs_winch() -> bool {
 pub fn create_winch_engines(
     config_base: impl FnOnce(&mut wasmtime::Config) -> anyhow::Result<()>,
 ) -> anyhow::Result<rt::DetNondet<wasmtime::Engine>> {
-    anyhow::ensure!(host_runs_winch(), "Winch needs x86_64 with AVX and AVX2");
+    anyhow::ensure!(host_runs_winch(), "Winch needs aarch64, or x86_64 with AVX");
     create_engine_pair(config_base, Backend::Winch)
 }
 
@@ -299,9 +303,9 @@ fn winch_engines_for_host(
     }
     anyhow::ensure!(
         force_backend != Some(Backend::Winch),
-        "Winch is forced but this host cannot run it: it needs x86_64 with AVX and AVX2"
+        "Winch is forced but this host cannot run it: it needs aarch64, or x86_64 with AVX"
     );
-    log_warn!(@operator, needs = "x86_64 with AVX and AVX2"; "this host cannot run Winch, every VM runs on Cranelift");
+    log_warn!(@operator, needs = "aarch64, or x86_64 with AVX"; "this host cannot run Winch, every VM runs on Cranelift");
     Ok(None)
 }
 

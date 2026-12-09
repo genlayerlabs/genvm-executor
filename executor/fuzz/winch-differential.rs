@@ -19,9 +19,22 @@ static ENGINES: LazyLock<Engines> = LazyLock::new(|| {
     };
     Engines {
         cranelift: supervisor::create_engines(no_cache).unwrap(),
-        winch: supervisor::create_winch_engines(no_cache).unwrap(),
+        winch: supervisor::create_winch_engines(|config| {
+            config.cache(None);
+            // Exercises the AVX-only paths of an x86_64 host without AVX2
+            if std::env::var_os(WINCH_WITHOUT_AVX2).is_some() {
+                // SAFETY: it only takes away an extension the host has
+                unsafe {
+                    config.cranelift_flag_set("has_avx2", "false");
+                }
+            }
+            Ok(())
+        })
+        .unwrap(),
     }
 });
+
+const WINCH_WITHOUT_AVX2: &str = "GENVM_FUZZ_WINCH_WITHOUT_AVX2";
 
 /// Winch must stay linear on any module, including large multi-value block
 /// types that make Cranelift's SSA builder quadratic

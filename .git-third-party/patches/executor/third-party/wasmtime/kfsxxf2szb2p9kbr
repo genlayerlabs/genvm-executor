@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kp2pml30 <kp2pml30@gmail.com>
+Date: Wed, 9 Dec 2026 15:59:25 +0900
+Subject: [PATCH] =?UTF-8?q?feat(wasm):=20splat=20without=20avx2=20under=20?=
+ =?UTF-8?q?winch=20on=20x64=20=E2=9C=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ winch/codegen/src/isa/x64/masm.rs | 51 ++++++++++++++++++++++++++++---
+ 1 file changed, 47 insertions(+), 4 deletions(-)
+
+diff --git a/winch/codegen/src/isa/x64/masm.rs b/winch/codegen/src/isa/x64/masm.rs
+index 94a6656..4aec23d 100644
+--- a/winch/codegen/src/isa/x64/masm.rs
++++ b/winch/codegen/src/isa/x64/masm.rs
+@@ -503,9 +503,17 @@ impl Masm for MacroAssembler {
+                         Self::vpshuf_mask_for_64_bit_splats(),
+                         OperandSize::S32,
+                     );
+-                } else {
++                } else if self.flags.has_avx2() {
+                     self.asm
+                         .xmm_vpbroadcast_mr(&src, dst, size, UNTRUSTED_FLAGS);
++                } else {
++                    self.with_scratch::<IntScratch, _>(|masm, scalar| {
++                        masm.load_impl(src, scalar.writable(), size, UNTRUSTED_FLAGS)?;
++                        masm.asm
++                            .xmm_vpinsr_rrr(dst, dst.to_reg(), scalar.inner(), 0, size);
++                        wasmtime_environ::error::Ok(())
++                    })?;
++                    self.splat_lane_zero_without_avx2(dst.to_reg(), dst, size)?;
+                 }
+             }
+             LoadKind::VectorLane(LaneSelector { lane, size }) => {
+@@ -1683,9 +1691,7 @@ impl Masm for MacroAssembler {
+                     );
+                 }
+             }
+-        } else {
+-            self.ensure_has_avx2()?;
+-
++        } else if self.flags.has_avx2() {
+             match src {
+                 RegImm::Reg(src) => self.asm.xmm_vpbroadcast_rr(src, dst, size.lane_size()),
+                 RegImm::Imm(imm) => {
+@@ -1698,6 +1704,18 @@ impl Masm for MacroAssembler {
+                     );
+                 }
+             }
++        } else {
++            self.ensure_has_avx()?;
++            let src = match src {
++                RegImm::Reg(src) => src,
++                RegImm::Imm(imm) => {
++                    let src = self.asm.add_constant(&imm.to_bytes());
++                    self.asm
++                        .xmm_vpinsr_rrm(dst, dst.to_reg(), &src, 0, size.lane_size());
++                    dst.to_reg()
++                }
++            };
++            self.splat_lane_zero_without_avx2(src, dst, size.lane_size())?;
+         }
+ 
+         context
+@@ -3632,6 +3650,31 @@ impl MacroAssembler {
+         }
+     }
+ 
++    /// Copies lane 0 of `src`, of `size`, to every lane of `dst` with AVX
++    /// alone, matching what `vpbroadcast` from AVX2 computes.
++    fn splat_lane_zero_without_avx2(
++        &mut self,
++        src: Reg,
++        dst: WritableReg,
++        size: OperandSize,
++    ) -> Result<()> {
++        match size {
++            OperandSize::S8 => self.with_scratch::<FloatScratch, _>(|masm, zeros| {
++                masm.asm
++                    .xmm_vpxor_rrr(zeros.inner(), zeros.inner(), zeros.writable());
++                masm.asm.xmm_vpshufb_rrr(dst, src, zeros.inner());
++            }),
++            OperandSize::S16 => {
++                self.asm.xmm_vpshuf_rr(src, dst, 0, OperandSize::S16);
++                self.asm
++                    .xmm_vpshuf_rr(dst.to_reg(), dst, 0, OperandSize::S32);
++            }
++            OperandSize::S32 => self.asm.xmm_vpshuf_rr(src, dst, 0, OperandSize::S32),
++            _ => bail!(CodeGenError::unexpected_operand_size()),
++        }
++        Ok(())
++    }
++
+     /// The mask to use when performing a `vpshuf` operation for a 64-bit splat.
+     fn vpshuf_mask_for_64_bit_splats() -> u8 {
+         // Results in the first 4 bytes and second 4 bytes being
