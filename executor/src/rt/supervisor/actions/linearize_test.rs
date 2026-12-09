@@ -122,7 +122,7 @@ async fn linearize(
     res
 }
 
-// ── With ────────────────────────────────────────────────────────────
+// -- With ------------------------------------------------------------
 
 #[tokio::test]
 async fn with_restores_outer_runner_and_contexts_after_its_action() {
@@ -159,7 +159,7 @@ async fn with_restores_outer_runner_and_contexts_after_its_action() {
     );
 }
 
-// ── When ────────────────────────────────────────────────────────────
+// -- When ------------------------------------------------------------
 
 const WHEN_BOTH_MODES: &str = r#"{"Seq": [
     {"When": {"cond": "det", "action": {"AddEnv": {"name": "MODE", "val": "det"}}}},
@@ -195,7 +195,7 @@ async fn when_keeps_only_the_nondet_branch_in_a_nondet_vm() {
     );
 }
 
-// ── Depends ─────────────────────────────────────────────────────────
+// -- Depends ---------------------------------------------------------
 
 #[tokio::test]
 async fn depends_on_the_same_runner_twice_is_linearized_once() {
@@ -227,7 +227,7 @@ async fn depends_on_the_same_runner_twice_is_linearized_once() {
     );
 }
 
-// ── Failures ────────────────────────────────────────────────────────
+// -- Failures --------------------------------------------------------
 
 /// `base` uses `With a { Depends dep }`, and `dep` depends on an unlisted runner
 async fn linearize_missing(debug_mode: DebugMode) -> (String, Option<String>) {

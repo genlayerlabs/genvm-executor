@@ -765,7 +765,7 @@ fn compile_bomb_stays_flat_with_winch() {
     assert!(peak_kb < 100 * 1024, "peak RSS {peak_kb} kB");
 }
 
-// ── Splats: AVX2 broadcasts and their AVX-only fallback ─────────────
+// -- Splats: AVX2 broadcasts and their AVX-only fallback -------------
 
 /// A module whose `run` splats `splat`, a v128 expression of the `i32` param,
 /// stores it at 0 and returns its 4 `i32` lanes
