@@ -342,15 +342,6 @@ impl VM<wasmtime::Instance> {
     }
 }
 
-impl<T> VM<T> {
-    pub fn map(mut self, f: impl FnOnce(&mut VMBase, T) -> T) -> VM<T> {
-        VM {
-            data: f(&mut self.vm_base, self.data),
-            vm_base: self.vm_base,
-        }
-    }
-}
-
 pub struct VMBase {
     pub(super) store: wasmtime::Store<WasmtimeStoreData>,
     pub(super) linker: wasmtime::Linker<WasmtimeStoreData>,
@@ -359,17 +350,30 @@ pub struct VMBase {
     pub(super) backend: rt::supervisor::Backend,
 }
 
-impl VMBase {
-    /// A VM with the WASI host functions linked and no instances yet
-    pub(super) fn new(
+/// A VM before its backend is chosen: it loads runners but has no store yet
+pub struct UnboundVM {
+    pub(super) data: WasmtimeStoreData,
+    pub(super) config_copy: wasi::base::Config,
+}
+
+impl UnboundVM {
+    pub(super) fn new(data: WasmtimeStoreData, config_copy: wasi::base::Config) -> Self {
+        Self { data, config_copy }
+    }
+
+    pub(super) fn into_vm_data(self) -> Box<wasi::genlayer_sdk::SingleVMData> {
+        Box::new(self.data.genlayer_ctx.genlayer_sdk.data)
+    }
+
+    /// Builds the store and the WASI linker on `engine`, which compiles every module this VM links
+    pub(super) fn bind(
+        self,
         engine: &wasmtime::Engine,
-        data: WasmtimeStoreData,
-        config_copy: wasi::base::Config,
         backend: rt::supervisor::Backend,
-    ) -> Result<Self, (anyhow::Error, Box<Self>)> {
+    ) -> Result<VMBase, (anyhow::Error, Box<VMBase>)> {
         let mut store = wasmtime::Store::new(
             engine,
-            data,
+            self.data,
             wasmtime::GenVMCtx {
                 // The executor has no cooperative cancellation; the manager kills the
                 // process on timeout. wasmtime still requires this flag, so feed it a
@@ -380,10 +384,10 @@ impl VMBase {
 
         store.limiter(|ctx| &mut ctx.limits);
 
-        let mut vm_base = Self {
+        let mut vm_base = VMBase {
             store,
             linker: wasmtime::Linker::new(engine),
-            config_copy,
+            config_copy: self.config_copy,
             backend,
         };
 
@@ -397,16 +401,9 @@ impl VMBase {
             Err(e) => Err((e, Box::new(vm_base))),
         }
     }
+}
 
-    /// Moves the VM onto another engine; only valid before any instance exists
-    pub(super) fn rebind(
-        self,
-        engine: &wasmtime::Engine,
-        backend: rt::supervisor::Backend,
-    ) -> Result<Self, (anyhow::Error, Box<Self>)> {
-        Self::new(engine, self.store.into_data(), self.config_copy, backend)
-    }
-
+impl VMBase {
     pub fn wasm_store_hashes(&mut self) -> rt::errors::WasmStoreHashes {
         rt::errors::WasmStoreHashes(self.store.fingerprint().module_instances)
     }

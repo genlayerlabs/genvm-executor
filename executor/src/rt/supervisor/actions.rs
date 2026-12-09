@@ -17,13 +17,14 @@ pub(crate) use resolve::resolve_runner_id;
 use resolve::{Resolved, ResolvedKind};
 
 /// Applies init actions in two steps: [`Ctx::linearize`] loads every runner
-/// they reach without running wasm, then [`Ctx::run`] instantiates the modules
-pub struct Ctx<'a, 'b> {
+/// they reach without running wasm, on an [`rt::vm::UnboundVM`], then
+/// [`Ctx::run`] instantiates the modules on the bound [`rt::vm::VMBase`]
+pub struct Ctx<'a, 'b, V> {
     pub env: runners::actions::Env,
     pub visited: HashSet<symbol_table::GlobalSymbol>,
     pub topmost_runner_id: runners::Id,
     pub supervisor: &'a rt::supervisor::Supervisor,
-    pub vm: &'b mut rt::vm::VMBase,
+    pub vm: &'b mut V,
 }
 
 /// Validates a `Sandbox`/`RunNondet` `custom_runners` grant list against the

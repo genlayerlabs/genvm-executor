@@ -97,7 +97,7 @@ async fn linearize(
         visited: HashSet::from([top.canonical()]),
         topmost_runner_id: top.clone(),
         supervisor: &supervisor,
-        vm: &mut vm.vm_base,
+        vm: &mut vm,
     };
     let arch = ctx.get_arch(top.into()).await.unwrap();
     let res = match ctx.linearize(&action, arch).await {

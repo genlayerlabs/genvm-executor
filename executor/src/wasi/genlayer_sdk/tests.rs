@@ -1099,7 +1099,7 @@ impl EmissionTestContext {
     }
 
     /// Spawns a VM over `context.data`; the guard keeps its host and runners alive
-    pub(crate) async fn spawn_vm(self) -> (rt::vm::VM<()>, impl Sized) {
+    pub(crate) async fn spawn_vm(self) -> (rt::vm::UnboundVM, impl Sized) {
         let supervisor = self.context.data.supervisor.clone();
         let vm = rt::supervisor::spawn(&supervisor, Box::new(self.context.data))
             .await

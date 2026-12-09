@@ -576,7 +576,7 @@ impl Supervisor {
 pub async fn spawn(
     zelf: &Arc<Supervisor>,
     vm: Box<wasi::genlayer_sdk::SingleVMData>,
-) -> std::result::Result<rt::vm::VM<()>, rt::SpawnError> {
+) -> std::result::Result<rt::vm::UnboundVM, rt::SpawnError> {
     if vm.remaining_recursion == 0 {
         return Err(rt::SpawnError {
             error: rt::errors::Error::vm(public_abi::VmError::out_of().subvm_recursion()).into(),
@@ -608,8 +608,6 @@ pub async fn spawn(
 
     let config_copy = vm.conf.clone();
 
-    let engine = zelf.engines.get(vm.conf.permissions.deterministic);
-
     let limiter = vm.limiter.clone();
     let data = rt::vm::WasmtimeStoreData {
         limits: vm.limiter.clone(),
@@ -619,16 +617,8 @@ pub async fn spawn(
         })?,
     };
 
-    // `apply_contract_actions` may move the VM to Winch before it links anything
-    let mut vm_base = match rt::vm::VMBase::new(engine, data, config_copy, Backend::Cranelift) {
-        Ok(vm_base) => vm_base,
-        Err((error, vm_base)) => {
-            return Err(rt::SpawnError {
-                error,
-                state: Box::new(rt::SpawnErrorState::Spawned(vm_base)),
-            });
-        }
-    };
+    // `apply_contract_actions` binds the store once the runners decide the backend
+    let mut vm = rt::vm::UnboundVM::new(data, config_copy);
 
     // Inherit-at-spawn: perform a load action for each custom
     // runner granted to this child, charging its own limiter, *before* its main
@@ -636,11 +626,10 @@ pub async fn spawn(
     // The pins were carried in `SingleVMData`, so the content survives even if the
     // granting parent has died (queued nondet VMs).
     {
-        let is_det = vm_base.config_copy.permissions.deterministic;
-        let child_limiter = vm_base.store.data().limits.clone();
-        let store_data = vm_base.store.data_mut();
+        let is_det = vm.config_copy.permissions.deterministic;
+        let child_limiter = vm.data.limits.clone();
         let wasi::genlayer_sdk::Context { loaded, data, .. } =
-            &mut store_data.genlayer_ctx.genlayer_sdk;
+            &mut vm.data.genlayer_ctx.genlayer_sdk;
         let grants = std::mem::take(&mut data.granted_custom);
         let mut det_fingerprint = is_det.then_some(&mut data.det_subvm_hashes);
         for grant in grants {
@@ -657,10 +646,7 @@ pub async fn spawn(
                 det_fingerprint.as_deref_mut(),
                 grant,
             ) {
-                return Err(rt::SpawnError {
-                    error: e,
-                    state: Box::new(rt::SpawnErrorState::Spawned(Box::new(vm_base))),
-                });
+                return Err(unbound_error(e, vm));
             }
             zelf.action_recorder
                 .record_or_log(
@@ -675,12 +661,19 @@ pub async fn spawn(
         }
     }
 
-    Ok(rt::vm::VM { vm_base, data: () })
+    Ok(vm)
+}
+
+fn unbound_error(error: anyhow::Error, vm: rt::vm::UnboundVM) -> rt::SpawnError {
+    rt::SpawnError {
+        error,
+        state: Box::new(rt::SpawnErrorState::Unspawned(vm.into_vm_data())),
+    }
 }
 
 pub async fn apply_contract_actions(
     zelf: &std::sync::Arc<Supervisor>,
-    mut vm: rt::vm::VM<()>,
+    mut vm: rt::vm::UnboundVM,
 ) -> std::result::Result<rt::vm::VM<wasmtime::Instance>, rt::SpawnError> {
     fn spawned(error: anyhow::Error, vm_base: Box<rt::vm::VMBase>) -> rt::SpawnError {
         rt::SpawnError {
@@ -689,12 +682,12 @@ pub async fn apply_contract_actions(
         }
     }
 
-    let limiter = vm.vm_base.store.data_mut().limits.clone();
+    let limiter = vm.data.limits.clone();
 
     let (topmost_runner_id, actions, arch) =
         match load_contract_actions(zelf, &mut vm, &limiter).await {
             Ok(loaded) => loaded,
-            Err(e) => return Err(spawned(e, Box::new(vm.vm_base))),
+            Err(e) => return Err(unbound_error(e, vm)),
         };
 
     let mut ctx = actions::Ctx {
@@ -702,11 +695,11 @@ pub async fn apply_contract_actions(
         visited: HashSet::from([topmost_runner_id.canonical()]),
         topmost_runner_id,
         supervisor: zelf,
-        vm: &mut vm.vm_base,
+        vm: &mut vm,
     };
     let linear = match ctx.linearize(&actions, arch).await {
         Ok(linear) => linear,
-        Err(e) => return Err(spawned(e, Box::new(vm.vm_base))),
+        Err(e) => return Err(unbound_error(e, vm)),
     };
     let actions::Ctx {
         env,
@@ -715,20 +708,13 @@ pub async fn apply_contract_actions(
         ..
     } = ctx;
 
-    let is_det = vm.vm_base.config_copy.permissions.deterministic;
+    let is_det = vm.config_copy.permissions.deterministic;
     let backend = zelf.backend_for(linear.wasm_files().map(|wasm| wasm.runner.runner_id()));
     // The stable line the integration harness greps for, one per VM that runs wasm
     log_info!(backend = backend.as_str(); "wasm backend");
-    let mut vm_base = if backend == vm.vm_base.backend {
-        vm.vm_base
-    } else {
-        match vm
-            .vm_base
-            .rebind(zelf.engines_for(backend).get(is_det), backend)
-        {
-            Ok(vm_base) => vm_base,
-            Err((e, vm_base)) => return Err(spawned(e, vm_base)),
-        }
+    let mut vm_base = match vm.bind(zelf.engines_for(backend).get(is_det), backend) {
+        Ok(vm_base) => vm_base,
+        Err((e, vm_base)) => return Err(spawned(e, vm_base)),
     };
 
     let mut ctx = actions::Ctx {
@@ -750,14 +736,14 @@ pub async fn apply_contract_actions(
 /// Checks the contract's major and loads its runner and init actions
 async fn load_contract_actions(
     zelf: &std::sync::Arc<Supervisor>,
-    vm: &mut rt::vm::VM<()>,
+    vm: &mut rt::vm::UnboundVM,
     limiter: &rt::memlimiter::Limiter,
 ) -> anyhow::Result<(
     runners::Id,
     Arc<runners::InitAction>,
     runners::cache::ArchivePin,
 )> {
-    let data = &mut vm.vm_base.store.data_mut().genlayer_ctx.genlayer_sdk.data;
+    let data = &mut vm.data.genlayer_ctx.genlayer_sdk.data;
 
     let topmost_runner_id = data.conf.execution.topmost_runner_id.clone();
     let contract_major = data
@@ -780,10 +766,9 @@ async fn load_contract_actions(
     // loads, so a custom entry point granted to this VM is already loaded (free
     // here, not double charged). Charges this VM's own limiter.
     let arch = {
-        let is_det = vm.vm_base.config_copy.permissions.deterministic;
-        let store_data = vm.vm_base.store.data_mut();
+        let is_det = vm.config_copy.permissions.deterministic;
         let wasi::genlayer_sdk::Context { loaded, data, .. } =
-            &mut store_data.genlayer_ctx.genlayer_sdk;
+            &mut vm.data.genlayer_ctx.genlayer_sdk;
         let det_fingerprint = is_det.then_some(&mut data.det_subvm_hashes);
         actions::load_action(
             zelf,

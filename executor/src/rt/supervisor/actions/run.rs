@@ -51,7 +51,7 @@ pub(super) fn classify_instantiate_error(e: wasmtime::Error) -> anyhow::Error {
     .into()
 }
 
-impl Ctx<'_, '_> {
+impl Ctx<'_, '_, rt::vm::VMBase> {
     async fn compile_wasm(&self, wasm: &WasmFile) -> anyhow::Result<sync::DArc<wasmtime::Module>> {
         let path = &wasm.path;
         let contents = wasm

@@ -97,9 +97,9 @@ pub(super) fn apply_contexts(mut err: anyhow::Error, contexts: &VecDeque<String>
     err
 }
 
-impl Ctx<'_, '_> {
+impl Ctx<'_, '_, rt::vm::UnboundVM> {
     async fn resolve_runner(&self, id: &str) -> anyhow::Result<Resolved> {
-        let limiter = self.vm.store.data().limits.clone();
+        let limiter = self.vm.data.limits.clone();
         let id = resolve_runner_id(self.supervisor, &limiter, &self.topmost_runner_id, id).await?;
         Ok(id.into())
     }
@@ -109,7 +109,7 @@ impl Ctx<'_, '_> {
         // `custom:` dependency resolves against this VM's loaded set only --
         // a granted `custom:` runner cannot pull in a non-granted one.
         let is_det = self.vm.config_copy.permissions.deterministic;
-        let data = self.vm.store.data_mut();
+        let data = &mut self.vm.data;
         let limiter = data.limits.clone();
         let crate::wasi::genlayer_sdk::Context { loaded, data, .. } =
             &mut data.genlayer_ctx.genlayer_sdk;
