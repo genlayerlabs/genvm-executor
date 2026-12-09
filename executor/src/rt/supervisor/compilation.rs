@@ -43,6 +43,8 @@ impl super::Supervisor {
         let validating = || abi::consts::VmError::invalid_contract().wasm().validating();
         Self::validate_wasm(wasm).map_err(|e| rt::errors::Error::wrap(validating(), e))?;
 
+        // Fails only on what validation has already rejected, so an error here
+        // is an executor bug and stays internal
         let slots = engine.max_function_value_stack_slots(wasm)?;
         if slots > top_limits::WASM_STACK_VALUE_SLOTS {
             return Err(rt::errors::Error::wrap(

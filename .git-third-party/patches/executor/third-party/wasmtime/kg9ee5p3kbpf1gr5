@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: kp2pml30 <kp2pml30@gmail.com>
+Date: Wed, 9 Dec 2026 15:59:25 +0900
+Subject: [PATCH] =?UTF-8?q?fix(wasm):=20count=20value-stack=20slots=20alik?=
+ =?UTF-8?q?e=20in=20both=20modes=20and=20expose=20engine=20features=20?=
+ =?UTF-8?q?=F0=9F=90=9B?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ crates/wasmtime/src/compile/genvm.rs | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/crates/wasmtime/src/compile/genvm.rs b/crates/wasmtime/src/compile/genvm.rs
+index 95ed456..0186329 100644
+--- a/crates/wasmtime/src/compile/genvm.rs
++++ b/crates/wasmtime/src/compile/genvm.rs
+@@ -3,9 +3,17 @@ use crate::prelude::*;
+ use wasmtime_environ::{ModuleEnvironment, ModuleTypesBuilder, StaticModuleIndex};
+ 
+ impl Engine {
++    /// The wasm proposals this engine actually accepts, defaults included
++    pub fn wasm_features(&self) -> wasmparser::WasmFeatures {
++        self.features()
++    }
++
+     /// The most value-stack slots one defined function of `wasm` takes on
+-    /// entry, as both compilers charge it, so that a function over the limit
+-    /// can be rejected before compiling. Validates `wasm` on the way
++    /// entry, as both compilers charge it in non-deterministic mode, so that a
++    /// function over the limit can be rejected before compiling. Deterministic
++    /// mode charges at most as much, as its forbidden float ops only cut off
++    /// reachability, so counting this way gives both modes one verdict.
++    /// Validates `wasm` on the way
+     pub fn max_function_value_stack_slots(&self, wasm: &[u8]) -> Result<u32> {
+         let mut parser = wasmparser::Parser::new(0);
+         let mut validator = wasmparser::Validator::new_with_features(self.features());
+@@ -41,7 +49,7 @@ impl Engine {
+                 func_validator,
+                 body,
+                 num_results,
+-                self.tunables().floats_enabled,
++                true,
+             )?;
+             max = max.max(slots);
+         }

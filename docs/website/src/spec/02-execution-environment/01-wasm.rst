@@ -117,12 +117,17 @@ code and its dynamic call pattern — never on how the code was compiled:
 - **call stack**: starts at :ref:`gvm-def-consts-value-top-limits-wasm-call-depth`;
   every active frame costs :math:`1`.
 - **value stack**: starts at :ref:`gvm-def-consts-value-top-limits-wasm-stack-value-slots`;
-  every active frame costs its function's *value size* — the number of declared
-  locals plus the maximum operand-stack depth of the function body. The value
-  size is derived statically from the function's code; every value counts as
-  one slot regardless of its type. Function parameters are not part of the
-  callee's value size: for a plain ``call`` they are accounted in the
-  *caller*'s operand-stack depth (see the tail-call case below).
+  every active frame costs its function's *value size* — the number of its
+  parameters and declared locals plus the maximum operand-stack depth of the
+  function body. The value size is derived statically from the function's
+  code; every value counts as one slot regardless of its type. The depth
+  counts reachable code only: nothing after an instruction that never falls
+  through (``unreachable``, ``return``, ``br``, ``br_table``, a tail call, a
+  memory access whose static offset and size exceed the memory's declared
+  maximum, and in :ref:`gvm-def-det-mode` a forbidden floating point operation)
+  counts until the end of a block that a branch targets or, for ``if``, whose
+  other arm falls through. The arguments of a plain ``call`` count in both the
+  *caller*'s operand-stack depth and the *callee*'s parameters.
 
 The counters change only at frame boundaries:
 
@@ -138,9 +143,8 @@ The counters change only at frame boundaries:
 #. ``return_call`` (also ``return_call_indirect``): the *caller* refunds its
    own charges **before** transferring control, then the *callee* charges as
    under ``call`` — a tail-call chain therefore executes at constant depth.
-   The tail call's arguments are released by the *caller*'s refund and are
-   covered by no charge while the *callee* runs; the same holds for the
-   parameters of the initial host entry, which has no WASM *caller*.
+   The tail call's arguments are released by the *caller*'s refund and
+   charged again as the *callee*'s parameters.
 
 Calls into host functions charge nothing. Unwinding refunds nothing: whatever
 terminates execution early — a trap or a host-initiated exit — makes the
@@ -149,9 +153,10 @@ terminates execution early — a trap or a host-initiated exit — makes the
 An implementation may keep a native-stack safety backstop, but it must be
 sized so that it can never trip before these counters do.
 
-A function whose value size alone exceeds
-:ref:`gvm-def-consts-value-top-limits-wasm-stack-value-slots` is rejected when the
-module is compiled, with
+A function whose value size alone, counted as in
+:ref:`gvm-def-non-det-mode`, exceeds
+:ref:`gvm-def-consts-value-top-limits-wasm-stack-value-slots` makes its module
+fail validation in either mode, with
 :ref:`gvm-def-str-trie-value-vm-error-invalid-contract-wasm-validating`.
 
 RAM Consumption

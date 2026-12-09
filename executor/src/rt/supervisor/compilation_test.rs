@@ -232,7 +232,7 @@ fn every_engine_has_the_pinned_features() {
         ("winch det", &winch.det),
         ("winch non-det", &winch.non_det),
     ] {
-        assert_eq!(*engine.config().get_features(), WASM_FEATURES, "{name}");
+        assert_eq!(engine.wasm_features(), WASM_FEATURES, "{name}");
     }
 }
 
@@ -777,16 +777,68 @@ fn winch_engine_failure_on_a_capable_host_fails_startup() {
 
 /// One function whose operand stack alone needs `extra` slots past the limit
 fn value_slots_wasm(extra: isize) -> bytes::Bytes {
+    slots_wasm_with(0, 0, "", extra)
+}
+
+/// `params` and `locals` count as slots too; `prefix` runs before the pushes
+fn slots_wasm_with(params: usize, locals: usize, prefix: &str, extra: isize) -> bytes::Bytes {
     let depth = usize::try_from(top_limits::WASM_STACK_VALUE_SLOTS)
         .unwrap()
         .checked_add_signed(extra)
-        .unwrap();
+        .unwrap()
+        - params
+        - locals;
     let wat = format!(
-        "(module (func (export \"f\") {} {}))",
+        "(module (func (export \"f\") {} {} {prefix} {} {}))",
+        "(param i32)".repeat(params),
+        "(local i32)".repeat(locals),
         "(i32.const 0)".repeat(depth),
         "(drop)".repeat(depth)
     );
     bytes::Bytes::from(wat::parse_str(wat).unwrap())
+}
+
+async fn compiles_on_every_engine(supervisor: &Supervisor, wasm: bytes::Bytes) -> bool {
+    let mut verdicts = Vec::new();
+    for backend in [Backend::Cranelift, Backend::Winch] {
+        for is_det in [true, false] {
+            match supervisor
+                .compile_wasm(wasm.clone(), MODULE_PATH, is_det, backend)
+                .await
+            {
+                Ok(_) => verdicts.push(true),
+                Err(error) => {
+                    assert_validation_error(error);
+                    verdicts.push(false);
+                }
+            }
+        }
+    }
+    assert!(
+        verdicts.iter().all(|&v| v == verdicts[0]),
+        "engines disagree: {verdicts:?}"
+    );
+    verdicts[0]
+}
+
+#[tokio::test]
+async fn params_and_locals_count_toward_the_value_slot_limit() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    assert!(compiles_on_every_engine(supervisor, slots_wasm_with(3, 5, "", 0)).await);
+    assert!(!compiles_on_every_engine(supervisor, slots_wasm_with(3, 5, "", 1)).await);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn forbidden_float_op_does_not_change_the_value_slot_verdict() {
+    let fixture = EmissionTestContext::new(u32::MAX, 100);
+    let supervisor = &fixture.context.data.supervisor;
+    // Deterministic mode traps here, so it never reaches the pushes after it
+    let float_op = "(drop (f32.add (f32.const 1) (f32.const 2)))";
+    assert!(compiles_on_every_engine(supervisor, slots_wasm_with(0, 0, float_op, 0)).await);
+    assert!(!compiles_on_every_engine(supervisor, slots_wasm_with(0, 0, float_op, 1)).await);
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
