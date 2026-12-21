@@ -35,7 +35,7 @@ Subject: [PATCH] feat: rebase genvm
  28 files changed, 466 insertions(+), 52 deletions(-)
 
 diff --git a/Cargo.toml b/Cargo.toml
-index 52d3a61..5e997c8 100644
+index 12f5d91..d5f6103 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -370,18 +370,18 @@ wit-bindgen = { version = "0.60.0", default-features = false }
@@ -1023,7 +1023,7 @@ index 70ea869..5f9771b 100644
      }
  
 diff --git a/crates/environ/src/vmtypes.rs b/crates/environ/src/vmtypes.rs
-index 867c1b8..7830fa9 100644
+index b3738ef..ad775c5 100644
 --- a/crates/environ/src/vmtypes.rs
 +++ b/crates/environ/src/vmtypes.rs
 @@ -383,6 +383,12 @@ macro_rules! for_each_vm_type {
@@ -1129,7 +1129,7 @@ index f3f0a3f..698ffc6 100644
  
  fn _assertions_lib() {
 diff --git a/crates/wasmtime/src/runtime/func.rs b/crates/wasmtime/src/runtime/func.rs
-index 45108c4..7235085 100644
+index fa206eb..54a8ef1 100644
 --- a/crates/wasmtime/src/runtime/func.rs
 +++ b/crates/wasmtime/src/runtime/func.rs
 @@ -1448,6 +1448,32 @@ impl Func {
@@ -1312,7 +1312,7 @@ index 1904167..75d35d9 100644
  impl<T: fmt::Debug> fmt::Debug for Store<T> {
      fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
-index 0a9c934..44cee91 100644
+index 64a4d77..fd9c6e3 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
 +++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
 @@ -810,8 +810,10 @@ impl Default for VMStoreContext {
@@ -1326,7 +1326,7 @@ index 0a9c934..44cee91 100644
 +            async_guard_range: ptr::null_mut()..ptr::null_mut(),
              component_context: UnsafeCell::new([0; NUM_COMPONENT_CONTEXT_SLOTS]),
              current_thread: UnsafeCell::new(VMLazyThread::none()),
-         }
+             activation_count: UnsafeCell::new(0),
 diff --git a/crates/wiggle/generate/src/config.rs b/crates/wiggle/generate/src/config.rs
 index 43dd2bf..77a0528 100644
 --- a/crates/wiggle/generate/src/config.rs

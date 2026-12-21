@@ -1282,7 +1282,7 @@ index bd8f42f..b90a75d 100644
              memory_init_cow,
              other.memory_init_cow,
 diff --git a/crates/wasmtime/src/runtime/func.rs b/crates/wasmtime/src/runtime/func.rs
-index aecb991..0f22246 100644
+index 891e700..5e13b1b 100644
 --- a/crates/wasmtime/src/runtime/func.rs
 +++ b/crates/wasmtime/src/runtime/func.rs
 @@ -1511,7 +1511,10 @@ impl<'a, T: 'static> StoreContextMut<'a, T> {
@@ -1306,7 +1306,7 @@ index aecb991..0f22246 100644
  
      /// We need a pointer to the runtime limits, so we can update them from
      /// `drop`/`exit_wasm`.
-@@ -1689,6 +1694,8 @@ impl EntryStoreContext {
+@@ -1700,6 +1705,8 @@ impl EntryStoreContext {
                      .last_wasm_entry_trap_handler
                      .get(),
                  stack_chain,
@@ -1315,7 +1315,7 @@ index aecb991..0f22246 100644
                  vm_store_context,
              }
          }
-@@ -1713,6 +1720,10 @@ impl EntryStoreContext {
+@@ -1724,6 +1731,10 @@ impl EntryStoreContext {
              *(*self.vm_store_context).last_wasm_entry_trap_handler.get() =
                  self.last_wasm_entry_trap_handler;
              *(*self.vm_store_context).stack_chain.get() = self.stack_chain.clone();
@@ -1343,7 +1343,7 @@ index 3048be8..bcb0334 100644
              continuations: Vec::new(),
              instances: TryPrimaryMap::new(),
 diff --git a/crates/wasmtime/src/runtime/vm/vmcontext.rs b/crates/wasmtime/src/runtime/vm/vmcontext.rs
-index 44cee91..781007d 100644
+index fd9c6e3..5459d69 100644
 --- a/crates/wasmtime/src/runtime/vm/vmcontext.rs
 +++ b/crates/wasmtime/src/runtime/vm/vmcontext.rs
 @@ -721,6 +721,14 @@ const _: () = {
