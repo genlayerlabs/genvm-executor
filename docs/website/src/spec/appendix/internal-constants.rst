@@ -162,6 +162,13 @@ vm_recursion
 
 Value: ``512``
 
+.. _gvm-def-consts-value-top-limits-web-sockets:
+
+web_sockets
+~~~~~~~~~~~
+
+Value: ``8``
+
 .. _gvm-def-consts-value-top-limits-web-request-min-space:
 
 web_request_min_space

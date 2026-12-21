@@ -144,7 +144,7 @@ In addition to the RAM budget, the following hard limits apply:
   :ref:`gvm-def-str-trie-value-vm-error-out-of-emissions`
 - Maximum open file descriptors per :term:`sub-VM`: :ref:`gvm-def-consts-value-top-limits-max-fds`
 - Maximum locked storage slots: :ref:`gvm-def-consts-value-top-limits-locked-slots`
-- Minimum remaining RAM to issue a ``WebRequest``: :ref:`gvm-def-consts-value-top-limits-web-request-min-space` octets
+- Minimum remaining RAM to issue a ``WebRequest`` or ``WebSocketReceive``: :ref:`gvm-def-consts-value-top-limits-web-request-min-space` octets
 - Minimum remaining RAM to issue a ``WebRender``: :ref:`gvm-def-consts-value-top-limits-web-render-min-space` octets
 
 Exceeding any of these limits causes the :term:`sub-VM` to exit with :ref:`gvm-def-vm-error`.

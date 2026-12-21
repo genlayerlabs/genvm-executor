@@ -233,6 +233,56 @@ pub mod web_iface {
         #[calldata(default = default_false)]
         pub sign: bool,
     }
+
+    /// Payload for WebSocketConnect operations.
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Encode, Decode, Debug)]
+    #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+    pub struct WebSocketConnectPayload {
+        pub url: String,
+        #[cfg_attr(feature = "fuzzing", arbitrary(with = crate::abi::arb::arb_btreemap_bytes))]
+        pub headers: BTreeMap<String, bytes::Bytes>,
+        /// Subprotocols to offer, most preferred first
+        pub protocols: Vec<String>,
+    }
+
+    /// A message sent or received over a WebSocket.
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Encode, Decode, Debug)]
+    #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+    pub enum WebSocketMessage {
+        #[serde(rename = "text")]
+        #[calldata(rename = "text")]
+        Text(String),
+        #[serde(rename = "binary", with = "serde_bytes")]
+        #[calldata(
+            rename = "binary",
+            serialize_with = genlayer_calldata::codec::as_bytes::serialize,
+            deserialize_with = genlayer_calldata::codec::as_bytes::deserialize,
+        )]
+        Binary(Vec<u8>),
+    }
+
+    /// Payload for WebSocketSend operations.
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Encode, Decode, Debug)]
+    #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+    pub struct WebSocketSendPayload {
+        pub socket: u64,
+        pub message: WebSocketMessage,
+    }
+
+    /// Payload for WebSocketReceive operations.
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Encode, Decode, Debug)]
+    #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+    pub struct WebSocketReceivePayload {
+        pub socket: u64,
+        pub timeout_ms: u64,
+    }
+
+    /// Payload for WebSocketClose operations.
+    #[derive(Clone, PartialEq, Serialize, Deserialize, Encode, Decode, Debug)]
+    #[cfg_attr(feature = "fuzzing", derive(arbitrary::Arbitrary))]
+    pub struct WebSocketClosePayload {
+        pub socket: u64,
+    }
 }
 
 /// LLM module interface types for ExecPrompt and ExecPromptTemplate operations.
@@ -743,6 +793,10 @@ pub enum Message {
 
     WebRender(web_iface::RenderPayload),
     WebRequest(web_iface::RequestPayload),
+    WebSocketConnect(web_iface::WebSocketConnectPayload),
+    WebSocketSend(web_iface::WebSocketSendPayload),
+    WebSocketReceive(web_iface::WebSocketReceivePayload),
+    WebSocketClose(web_iface::WebSocketClosePayload),
     ExecPrompt(llm_iface::PromptPayload),
     ExecPromptTemplate(llm_iface::PromptTemplatePayload),
 

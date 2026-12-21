@@ -94,7 +94,7 @@ meaning beyond identifying the proposal as rejected.
 Module Result Encoding
 ----------------------
 
-Operations that invoke external modules (``WebRender``, ``WebRequest``, ``ExecPrompt``,
+Operations that invoke external modules (``WebRender``, ``WebRequest``, ``WebSocket*``, ``ExecPrompt``,
 ``ExecPromptTemplate``) return results as :ref:`Calldata Encoded <gvm-def-calldata-encoding>`
 data with a success/error wrapper:
 
@@ -150,6 +150,21 @@ Where ``Response`` is:
        "body": Bytes             // Response body
      }
    }
+
+``WebSocket*`` Responses
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+.. code-block::
+
+   // WebSocketConnect. "protocol" is the subprotocol the server chose, if any
+   {"ok": {"websocket": {"socket": Number, "protocol": String | null}}}
+
+   // WebSocketReceive
+   {"ok": {"message": {"text": String}}}
+   {"ok": {"message": {"binary": Bytes}}}
+
+   // WebSocketSend, WebSocketClose
+   {"ok": "done"}
 
 ``ExecPrompt`` Response
 ~~~~~~~~~~~~~~~~~~~~~~~

@@ -139,6 +139,12 @@ impl Module {
         lock.stream = None;
     }
 
+    /// Talks to `stream` instead of connecting, without a hello
+    #[cfg(test)]
+    pub(crate) async fn set_stream(&self, stream: BoxedStream) {
+        self.imp.lock().await.stream = Some(stream);
+    }
+
     async fn send_impl<R, V>(&self, val: V) -> anyhow::Result<std::result::Result<R, GenericValue>>
     where
         V: calldata::codec::Encode<Vec<u8>, Error = std::convert::Infallible>,

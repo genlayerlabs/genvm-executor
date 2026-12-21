@@ -543,6 +543,7 @@ pub async fn run_with_impl(
         det_subvm_hashes: Default::default(),
         // The root VM inherits no custom runners; it loads its own tree at init.
         granted_custom: Vec::new(),
+        web_sockets: Default::default(),
     });
 
     let mut run_result = rt::spawn_apply_run(&supervisor, essential_data).await?;

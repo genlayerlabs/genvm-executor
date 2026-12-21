@@ -599,6 +599,103 @@ Requirements
 #. :ref:`gvm-def-non-det-mode` execution
 #. Web module availability
 
+.. _gvm-def-gl-call-web-socket:
+
+``WebSocket*`` Messages
+-----------------------
+
+Open a WebSocket using GenVM web module and exchange messages over it.
+
+Payload
+~~~~~~~
+
+.. code-block::
+
+   {
+     "WebSocketConnect": {
+       "url": String,             // "ws://" or "wss://" URL
+       "headers": Map,            // String -> Bytes mapping of handshake headers
+       "protocols": Array         // Subprotocols to offer, most preferred first
+     }
+   }
+
+   {
+     "WebSocketSend": {
+       "socket": Number,          // As returned by WebSocketConnect
+       "message": Message
+     }
+   }
+
+   {
+     "WebSocketReceive": {
+       "socket": Number,
+       "timeout_ms": Number       // How long to wait for a message
+     }
+   }
+
+   {
+     "WebSocketClose": {
+       "socket": Number
+     }
+   }
+
+Where ``Message`` is ``{"text": String}`` or ``{"binary": Bytes}``
+
+Requirements
+~~~~~~~~~~~~
+
+#. :ref:`gvm-def-non-det-mode` execution
+#. Web module availability
+
+Semantics
+~~~~~~~~~
+
+#. A socket belongs to the :term:`sub-VM` that opened it. Using any other
+   socket, or one passed to ``WebSocketClose`` before, fails with ``Inval``
+#. Sockets that are still open when their :term:`sub-VM` finishes are closed
+#. A :term:`sub-VM` can hold at most
+   :ref:`gvm-def-consts-value-top-limits-web-sockets` sockets. A socket counts
+   until it is passed to ``WebSocketClose``, even if the server closed it
+#. ``WebSocketReceive`` returns messages in the order the server sent them.
+   Messages that arrive between calls are kept until received
+#. Handshake redirects are not followed
+#. The web module answers pings only during ``WebSocketReceive`` on that socket
+
+Failures are reported as :ref:`module errors <gvm-def-module-result-encoding>`
+with one of these causes. ``WebSocketConnect`` also reports those that
+``WebRequest`` has for a rejected URL or header, a forbidden address
+(``ADDRESS_FORBIDDEN``) and a failed connection (``SENDING_REQUEST``); none of
+them opens a socket
+
+.. list-table::
+   :header-rows: 1
+
+   * - Cause
+     - Meaning
+     - Socket
+   * - ``WEBSOCKET_HANDSHAKE_FAILED``
+     - The server did not accept the WebSocket handshake
+     - Not opened
+   * - ``WEBSOCKET_TOO_MANY_OPEN``
+     - The :term:`sub-VM` holds too many sockets, or the web module has too many
+       open for the whole execution
+     - Not opened
+   * - ``WEBSOCKET_TIMEOUT``
+     - No message arrived in time. The web module may shorten the timeout
+     - Stays open
+   * - ``WEBSOCKET_MESSAGE_TOO_LARGE``
+     - ``WebSocketSend``: the message is over the web module's limit and was not
+       sent
+     - Stays open
+   * - ``WEBSOCKET_MESSAGE_TOO_LARGE``
+     - ``WebSocketReceive``: the message does not fit the remaining RAM or the
+       web module's limit
+     - Closed
+   * - ``WEBSOCKET_CLOSED``
+     - The connection is closed. ``ctx`` has ``code`` and ``reason`` if the
+       server sent them
+     - Closed
+
 ``ExecPrompt`` Message
 ----------------------
 
