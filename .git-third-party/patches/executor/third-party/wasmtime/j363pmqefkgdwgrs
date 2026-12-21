@@ -1499,7 +1499,7 @@ index 91870e7..64565d5 100644
          Self::Internal(InternalError::InvalidSPOffset)
      }
 diff --git a/winch/codegen/src/codegen/mod.rs b/winch/codegen/src/codegen/mod.rs
-index 5418df3..5d433a1 100644
+index 7ab1508..5f1a2c2 100644
 --- a/winch/codegen/src/codegen/mod.rs
 +++ b/winch/codegen/src/codegen/mod.rs
 @@ -1,6 +1,6 @@

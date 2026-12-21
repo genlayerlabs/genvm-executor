@@ -102,7 +102,7 @@ index b1c9578..755a4ac 100644
      Ok(())
  }
 diff --git a/tests/all/traps.rs b/tests/all/traps.rs
-index b80bfa7..14dd27e 100644
+index 6b43b24..4a8e96f 100644
 --- a/tests/all/traps.rs
 +++ b/tests/all/traps.rs
 @@ -1767,9 +1767,9 @@ fn return_call_indirect_to_imported_function(config: &mut Config) -> Result<()>

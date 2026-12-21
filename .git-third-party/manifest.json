@@ -2,16 +2,16 @@
 	"repos": {
 		"executor/third-party/wasmtime": {
 			"url": "https://github.com/bytecodealliance/wasmtime.git",
-			"commit": "4a166e807614dfd4fd21a7deff9b53983e1b7651",
+			"commit": "41bebab129cd4beef397c702738ac0685c6b63d1",
 			"patches": [
-				"bzvzsqh9y0xpn4sr",
-				"zasamft0460kf9dc",
+				"msw679gpzsaff8zr",
+				"1f868f0c27s6vg3x",
 				"vjpk415t4mrqsecz",
 				"vcdeph65gzvk3bhw",
-				"e4qzp6dnn86mrd6g",
-				"7d6085pr3kaqdaw5",
-				"6h3gcnn766pb0tp4",
-				"xv7rqb5gkjraw8fg",
+				"edhtzwpbq4feqd9b",
+				"nppzjekrg1k0wa7e",
+				"j363pmqefkgdwgrs",
+				"zbcnaxhakf75x3ew",
 				"p9ayf0x5974pegy9",
 				"kg9ee5p3kbpf1gr5",
 				"kfsxxf2szb2p9kbr"

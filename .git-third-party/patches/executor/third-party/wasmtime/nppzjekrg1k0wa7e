@@ -1341,10 +1341,10 @@ index 0000000..3e78add
 +    })
 +}
 diff --git a/crates/environ/src/lib.rs b/crates/environ/src/lib.rs
-index 2be10ed..2a2c8af 100644
+index 136c3dd..a27a8d6 100644
 --- a/crates/environ/src/lib.rs
 +++ b/crates/environ/src/lib.rs
-@@ -22,6 +22,7 @@ pub mod prelude;
+@@ -25,6 +25,7 @@ pub mod prelude;
  
  mod address_map;
  mod frame_table;
@@ -1352,7 +1352,7 @@ index 2be10ed..2a2c8af 100644
  #[macro_use]
  mod builtin;
  pub mod bytes;
-@@ -53,6 +54,7 @@ pub use crate::builtin::*;
+@@ -56,6 +57,7 @@ pub use crate::builtin::*;
  pub use crate::demangling::*;
  pub use crate::frame_table::*;
  pub use crate::gc::*;
@@ -1361,7 +1361,7 @@ index 2be10ed..2a2c8af 100644
  pub use crate::key::*;
  pub use crate::module::*;
 diff --git a/winch/codegen/src/codegen/mod.rs b/winch/codegen/src/codegen/mod.rs
-index 4d52a80..5418df3 100644
+index f664046..7ab1508 100644
 --- a/winch/codegen/src/codegen/mod.rs
 +++ b/winch/codegen/src/codegen/mod.rs
 @@ -22,7 +22,9 @@ use wasmparser::{
@@ -1525,7 +1525,7 @@ index 4d52a80..5418df3 100644
              ControlStackFrame::pop_abi_results_impl(
                  &mut self.sig.results,
                  &mut self.context,
-@@ -2165,7 +2258,7 @@ where
+@@ -2177,7 +2270,7 @@ where
      /// Emits a series of instructions that load the `fuel_consumed` field from
      /// `VMStoreContext`.
      fn emit_load_fuel_consumed(&mut self, fuel_reg: Reg) -> Result<()> {
@@ -1534,7 +1534,7 @@ index 4d52a80..5418df3 100644
          let fuel_offset = self.env.vmoffsets.ptr.vm_store_context().fuel_consumed();
          self.masm.load_ptr(
              self.masm
-@@ -2244,7 +2337,7 @@ where
+@@ -2256,7 +2349,7 @@ where
          epoch_counter_reg: Reg,
      ) -> Result<()> {
          let epoch_ptr_offset = self.env.vmoffsets.ptr.vmctx_epoch_ptr();
@@ -1543,7 +1543,7 @@ index 4d52a80..5418df3 100644
          let epoch_deadline_offset = self.env.vmoffsets.ptr.vm_store_context().epoch_deadline();
  
          // Load the current epoch value into `epoch_counter_var`.
-@@ -2285,7 +2378,7 @@ where
+@@ -2297,7 +2390,7 @@ where
              return Ok(());
          }
  
