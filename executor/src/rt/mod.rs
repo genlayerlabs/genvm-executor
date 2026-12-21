@@ -143,8 +143,8 @@ pub async fn spawn_apply_run(
         spawn_apply_run_inner(supervisor, vm),
     )
     .await;
-    match res {
-        Ok(res) => Ok(res),
+    let mut res = match res {
+        Ok(res) => res,
         Err(SpawnError { error, state }) => {
             let (wasm_store_hashes, vm_data) = match *state {
                 SpawnErrorState::Spawned(mut vm_base) => (
@@ -157,16 +157,21 @@ pub async fn spawn_apply_run(
             log_debug!(error:ah = error; "spawn_apply_run failed");
 
             match errors::unwrap_vm_errors_backtrace(errors::UnwrapDynError::from(error)) {
-                Ok((run_ok, backtrace)) => Ok(vm::RunResult {
+                Ok((run_ok, backtrace)) => vm::RunResult {
                     run_ok,
                     backtrace,
                     wasm_store_hashes,
                     vm_data,
-                }),
-                Err(e) => Err(e),
+                },
+                // The whole run ends, and the web module closes everything with it
+                Err(e) => return Err(e),
             }
         }
-    }
+    };
+
+    let web_sockets = std::mem::take(&mut res.vm_data.web_sockets);
+    wasi::genlayer_sdk::web_socket::close_all(supervisor, web_sockets).await;
+    Ok(res)
 }
 
 async fn spawn_apply_run_inner(

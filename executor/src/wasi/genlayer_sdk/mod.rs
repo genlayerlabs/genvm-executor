@@ -22,6 +22,7 @@ mod message;
 mod run;
 #[cfg(test)]
 pub(crate) mod tests;
+pub(crate) mod web_socket;
 
 // Leader-result parsing/stripping. Pure functions over untrusted bytes,
 // re-exported (rather than making `run` public) so the fuzz targets can reach
@@ -185,6 +186,8 @@ pub struct SingleVMData {
     /// own limiter, before its main runner loads. Empty for the
     /// root VM. Drained at spawn.
     pub granted_custom: Vec<crate::runners::cache::ArchivePin>,
+    /// WebSockets this VM opened and has not closed; closed when it ends
+    pub web_sockets: std::collections::BTreeSet<u64>,
 }
 
 impl SingleVMData {
@@ -470,9 +473,17 @@ async fn taskify<T>(
 where
     T: calldata::codec::Encode<Vec<u8>, Error = std::convert::Infallible> + Send,
 {
-    match fut.await? {
-        Ok(r) => Ok(encode_tagged("ok", &r)),
-        Err(e) => Ok(encode_tagged("error", &e)),
+    Ok(encode_answer(fut.await?))
+}
+
+/// The result envelope of a module call, as the contract reads it
+fn encode_answer<T>(answer: std::result::Result<T, GenericValue>) -> Box<[u8]>
+where
+    T: calldata::codec::Encode<Vec<u8>, Error = std::convert::Infallible>,
+{
+    match answer {
+        Ok(r) => encode_tagged("ok", &r),
+        Err(e) => encode_tagged("error", &e),
     }
 }
 
@@ -637,6 +648,16 @@ impl generated::genlayer_sdk::GenlayerSdk for ContextVFS<'_> {
             }
             gl_call::Message::WebRequest(request_payload) => {
                 self.gl_call_web_request(request_payload).await
+            }
+            gl_call::Message::WebSocketConnect(payload) => {
+                self.gl_call_web_socket_connect(payload).await
+            }
+            gl_call::Message::WebSocketSend(payload) => self.gl_call_web_socket_send(payload).await,
+            gl_call::Message::WebSocketReceive(payload) => {
+                self.gl_call_web_socket_receive(payload).await
+            }
+            gl_call::Message::WebSocketClose(payload) => {
+                self.gl_call_web_socket_close(payload).await
             }
             gl_call::Message::ExecPrompt(prompt_payload) => {
                 self.gl_call_exec_prompt(prompt_payload).await
@@ -884,6 +905,25 @@ impl Context {
 }
 
 impl ContextVFS<'_> {
+    /// How many octets a module may answer with, leaving room for overhead.
+    /// Exits with out of memory when less than `min_space` is left
+    fn module_response_limit(
+        &self,
+        min_space: u32,
+        operation: &str,
+    ) -> Result<u32, generated::types::Error> {
+        let space_left = self.context.limiter.get_remaining_memory();
+
+        if space_left < min_space {
+            log_warn!(@user, space_left = space_left, operation = operation; "not enough memory for a module response");
+            return Err(generated::types::Error::trap(crate::anyhow_to_wasmtime(
+                rt::errors::Error::vm(abi::consts::VmError::out_of().memory().val()).into(),
+            )));
+        }
+
+        Ok((u64::from(space_left) * 3 / 4).into_int_downcast_panicking())
+    }
+
     async fn gl_call_web_render(
         &mut self,
         render_payload: gl_call::web_iface::RenderPayload,
@@ -893,17 +933,8 @@ impl ContextVFS<'_> {
             return Err(generated::types::Errno::Forbidden.into());
         }
 
-        let space_left = self.context.limiter.get_remaining_memory();
-
-        if space_left < top_limits::WEB_RENDER_MIN_SPACE {
-            log_warn!(@user, space_left = space_left; "not enough memory for web render");
-            return Err(generated::types::Error::trap(crate::anyhow_to_wasmtime(
-                rt::errors::Error::vm(abi::consts::VmError::out_of().memory().val()).into(),
-            )));
-        }
-
         let space_left_with_overhead =
-            (u64::from(space_left) * 3 / 4).into_int_downcast_panicking();
+            self.module_response_limit(top_limits::WEB_RENDER_MIN_SPACE, "web render")?;
 
         let web = self.context.data.supervisor.modules.web.clone();
         let task = taskify(async move {
@@ -929,17 +960,8 @@ impl ContextVFS<'_> {
             return Err(generated::types::Errno::Forbidden.into());
         }
 
-        let space_left = self.context.limiter.get_remaining_memory();
-
-        if space_left < top_limits::WEB_REQUEST_MIN_SPACE {
-            log_warn!(@user, space_left = space_left; "not enough memory for web request");
-            return Err(generated::types::Error::trap(crate::anyhow_to_wasmtime(
-                rt::errors::Error::vm(abi::consts::VmError::out_of().memory().val()).into(),
-            )));
-        }
-
         let space_left_with_overhead =
-            (u64::from(space_left) * 3 / 4).into_int_downcast_panicking();
+            self.module_response_limit(top_limits::WEB_REQUEST_MIN_SPACE, "web request")?;
 
         let web = self.context.data.supervisor.modules.web.clone();
         let task = taskify(async move {

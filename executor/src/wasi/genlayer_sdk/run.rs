@@ -482,6 +482,7 @@ impl ContextVFS<'_> {
             // pins keep the content alive until the (possibly queued) child
             // spawns and load-actions them against its own limiter.
             granted_custom: args.child_custom,
+            web_sockets: Default::default(),
         });
 
         rt::supervisor::NonDetVMTask {
@@ -559,6 +560,7 @@ impl ContextVFS<'_> {
             // A CallContract child is granted the caller's full custom set;
             // its spawn load-actions each into the child.
             granted_custom: self.context.loaded.custom_pins(),
+            web_sockets: Default::default(),
         })
     }
 
@@ -1055,6 +1057,7 @@ impl ContextVFS<'_> {
             accumulator: stolen_data,
             det_subvm_hashes: Default::default(),
             granted_custom: child_custom,
+            web_sockets: Default::default(),
         });
 
         let my_res = spawn_sub_vm(supervisor.clone(), vm_data)

@@ -607,7 +607,7 @@ fn descendant_grant_rejects_budget_arithmetic_overflow() {
     assert!(matches!(external_unit, Err(GrantValidationError::External)));
 }
 
-fn errno(e: generated::types::Error) -> generated::types::Errno {
+pub(super) fn errno(e: generated::types::Error) -> generated::types::Errno {
     e.downcast().expect("expected a plain errno, got a trap")
 }
 
@@ -1324,6 +1324,7 @@ impl EmissionTestContext {
                 },
                 det_subvm_hashes: Default::default(),
                 granted_custom: Vec::new(),
+                web_sockets: Default::default(),
             },
             loaded: Default::default(),
             limiter: limiter.clone(),
@@ -2792,7 +2793,7 @@ fn nested_blob() -> calldata::Map<calldata::Value> {
     ])
 }
 
-async fn gl_call_wire(
+pub(super) async fn gl_call_wire(
     test: &mut EmissionTestContext,
     request: &[u8],
 ) -> Result<generated::types::Fd, generated::types::Error> {

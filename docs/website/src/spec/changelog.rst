@@ -197,3 +197,10 @@ Breaking
    :ref:`gvm-def-consts-value-top-limits-wasm-stack-value-slots` fails with
    :ref:`gvm-def-str-trie-value-vm-error-invalid-contract-wasm-validating` when
    its module is compiled; it previously compiled and trapped on every call
+
+Added
+~~~~~
+
+#. ``gl_call`` accepts ``WebSocketConnect``, ``WebSocketSend``,
+   ``WebSocketReceive`` and ``WebSocketClose``. See
+   :ref:`gvm-def-gl-call-web-socket`
